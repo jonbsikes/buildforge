@@ -774,18 +774,18 @@ All journal entries are posted automatically by server actions. **Never manually
 - `src/app/actions/invoices.ts` — `approveInvoice`, `advanceInvoiceStatus`, `payInvoiceAutoDraft`
 - `src/app/actions/draws.ts` — `submitDraw`, `fundDraw`, `markVendorPaymentPaid`
 
-### Manual JE conventions (no code path yet)
+### Lot transfer JEs
 
-**Lot transfers from Prairie Sky CIP to home WIP.** Currently posted via SQL. Each lot transfer must be a balanced JE with these tags so both BS WIP and Job Cost stay in sync:
+**Lot transfers from Prairie Sky CIP to home WIP.** Posted via `transferLot()` in `src/app/actions/lot-transfers.ts` — the "Transfer Lot" button on a home construction project page (admin only). The action validates project types, blocks duplicate references, and posts a balanced JE with these tags so both BS WIP and Job Cost stay in sync:
 
 - DR `1210` Construction WIP, project = home, **cost_code 34 "Lot"**, amount = per-lot allocation
 - CR `1230` CIP — Land Improvements, project = Prairie Sky, **cost_code 126 "Lot Sale Allocation"**, same amount
-- Reference: `LOT-XFER-<address>` (e.g. `LOT-XFER-7081`)
+- Reference: `LOT-XFER-<house number>` (e.g. `LOT-XFER-7081`) — derived from the home project's address
 - Description on each line: `"Lot N → <full address>"` so the credit reads naturally on Prairie Sky's Job Cost report
 
 **Why cc 126 on the Prairie Sky side instead of cc 1 Raw Land:** cc 1 should always reflect the original raw-land purchase prices ($345,623.43 today) and never decrease as lots sell. cc 126 carries the running negative balance of "lots already allocated out", with one line per lot for traceability. See the [Lot Sale Allocation reconciliation history](#) — established 2026-05-04 along with the broader BS WIP / Job Cost reconciliation.
 
-**Per-lot amount** must exclude refundable items (e.g. utility deposits) — it should match the actual lot cost the home will carry on its books, not 1/32 of total Prairie Sky CIP. As of 2026-05-04 the per-lot figure is $16,350.49.
+**Per-lot amount** must exclude refundable items (e.g. utility deposits) — it should match the actual lot cost the home will carry on its books, not 1/32 of total Prairie Sky CIP. As of 2026-05-04 the per-lot figure is $16,350.49 (`DEFAULT_LOT_AMOUNT` in `TransferLotButton.tsx` — update it there when the allocation changes).
 
 ---
 
@@ -838,7 +838,7 @@ All journal entries are posted automatically by server actions. **Never manually
 - File uploads: `documents` bucket for docs; `invoices` bucket for invoice attachments
 - Keep storage lean — no auto-upload of images unless user explicitly attaches them
 - **Supabase type fix:** `@supabase/ssr` passes Schema as 3rd generic but `supabase-js 2.101+` expects SchemaName (string). In `server.ts` and `client.ts`, cast the client: `return client as unknown as SupabaseClient<Database>;`
-- **Action file architecture:** All server actions live in `src/app/actions/`. There are no route-level `actions.ts` files under `src/app/(app)/**`. Current files: `banking.ts`, `bank-transactions.ts`, `contacts.ts`, `contracts.ts`, `cost-codes.ts`, `create-project.ts`, `documents.ts`, `draws.ts`, `field-logs.ts`, `invoice-batch.ts`, `invoices.ts`, `journal-entries.ts`, `notifications.ts`, `payments.ts`, `projects.ts`, `stages.ts`, `todos.ts`, `vendors.ts`
+- **Action file architecture:** All server actions live in `src/app/actions/`. There are no route-level `actions.ts` files under `src/app/(app)/**`. Current files: `banking.ts`, `bank-transactions.ts`, `contacts.ts`, `contracts.ts`, `cost-codes.ts`, `create-project.ts`, `documents.ts`, `draws.ts`, `field-logs.ts`, `invoice-batch.ts`, `invoices.ts`, `journal-entries.ts`, `lot-transfers.ts`, `notifications.ts`, `payments.ts`, `projects.ts`, `stages.ts`, `todos.ts`, `vendors.ts`
 - **GL system:** Write all new journal entries to `journal_entries` + `journal_entry_lines`. The `gl_entries` table is legacy — do not use it for new entries
 - **`wip_ap_posted` flag:** Set to `true` on an invoice once DR WIP / CR AP has been posted. `fundDraw` checks this flag before posting WIP/AP to prevent double-entry. Always check this flag when writing any code that might post WIP/AP entries
 - **`loans.current_balance`:** Auto-incremented by `fundDraw` — do not manually update unless correcting historical data

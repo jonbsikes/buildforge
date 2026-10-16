@@ -8,6 +8,8 @@ import {
 } from "lucide-react";
 import ProjectTabs from "@/components/projects/ProjectTabs";
 import DeleteProjectButton from "@/components/projects/DeleteProjectButton";
+import TransferLotButton from "@/components/projects/TransferLotButton";
+import AdminOnly from "@/components/ui/AdminOnly";
 import PinProjectButton from "@/components/dashboard/PinProjectButton";
 import ProgressRing from "@/components/ui/ProgressRing";
 import StatusBadge from "@/components/ui/StatusBadge";
@@ -120,6 +122,15 @@ export default async function ProjectDetailPage({ params }: Props) {
   const project = projectResult.data;
   const isHome = project.project_type === "home_construction";
   const lender = project.contacts as { id: string; name: string } | null;
+
+  // Land dev projects feed the "Transfer Lot" dialog (home projects only).
+  const landDevProjects = isHome
+    ? ((await supabase
+        .from("projects")
+        .select("id, name")
+        .eq("project_type", "land_development")
+        .order("name")).data ?? [])
+    : [];
 
   const phases = phasesResult.data ?? [];
   const totalSoldLots = phases.reduce((s, p) => s + (p.lots_sold ?? 0), 0);
@@ -422,6 +433,16 @@ export default async function ProjectDetailPage({ params }: Props) {
                   <PinProjectButton projectId={id} />
                   <StatusBadge status={project.status} />
 
+                  {isHome && (
+                    <AdminOnly>
+                      <TransferLotButton
+                        projectId={id}
+                        projectAddress={project.address}
+                        defaultLotNumber={project.lot}
+                        landDevProjects={landDevProjects}
+                      />
+                    </AdminOnly>
+                  )}
                   <Link href={`/projects/${id}/edit`} className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-gray-500 hover:text-[#4272EF] hover:bg-blue-50 border border-gray-200 rounded-lg transition-colors">
                     <Pencil size={13} />
                     Edit
