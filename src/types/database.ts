@@ -1920,6 +1920,19 @@ export type Database = {
         }
         Returns: string
       }
+      fund_draw_apply: {
+        Args: {
+          p_draw_id: string
+          p_fund_reference: string
+          p_journal_entries: Json
+          p_loan_increments: Json
+          p_wip_posted_invoice_ids: string[]
+          p_lock_invoice_ids: string[]
+          p_vendor_payments: Json
+          p_final_status: string
+        }
+        Returns: undefined
+      }
       get_balance_sheet_data: {
         Args: { p_as_of_date?: string; p_project_id?: string | null }
         Returns: {

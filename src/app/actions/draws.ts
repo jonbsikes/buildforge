@@ -9,7 +9,14 @@ import {
 } from "@/lib/cache";
 import { getAccountIdMap } from "@/lib/gl/accounts";
 import { postJournalEntry } from "@/lib/gl/postEntry";
-import { chunk } from "@/lib/supabase/batch";
+import { chunk, fetchInChunks } from "@/lib/supabase/batch";
+import {
+  buildFundingPlan,
+  drawFundReference,
+  type FundingInvoice,
+  type FundingLineItem,
+  type FundingLoan,
+} from "@/lib/draw-funding";
 import { drawTotal, selectInvoicesForLender } from "@/lib/draw-eligibility";
 
 // ---------------------------------------------------------------------------
@@ -559,27 +566,41 @@ export async function fundDraw(drawId: string): Promise<{ error?: string }> {
     return {
       error:
         draw.status === "funding"
-          ? "This draw is already being funded by another request"
+          ? "This draw is stuck in a half-funded state from an older version — review the GL before retrying"
           : "Only submitted draws can be marked as funded",
     };
   }
 
-  // Atomicity model: claim the draw FIRST with a conditional 'submitted' →
-  // 'funding' transition (concurrent calls race on that UPDATE — the loser
-  // claims 0 rows and exits before posting anything), then post all JEs and
-  // side effects, then flip 'funding' → 'funded' as the commit point. Any
-  // failure reverts to 'submitted' so the user can retry without DB surgery.
-
-  // Post JEs for funding event:
-  //   (a) DR Cash (1000) / CR Due from Lender (1120)  — cash arrived, receivable cleared
-  //   (b) DR Draws Pending Funding (2060) / CR per-loan Loan Payable (220x) — loan balance
-  //       increases NOW (not at submission)
+  // Atomicity model: read everything, compute the full funding plan in code
+  // (buildFundingPlan — pure and unit-tested), then apply it with ONE database
+  // call. fund_draw_apply runs in a single transaction and locks the draw row,
+  // so either every journal entry, loan balance, invoice flag and vendor
+  // payment lands or nothing does, and two concurrent calls cannot both fund.
   const lender = draw.contacts as { name: string } | null;
   const lenderName = lender?.name ?? "Unknown Lender";
   const displayName = drawDisplayName(draw.draw_date);
-  const today = new Date().toISOString().split("T")[0];
+  const today = new Date().toISOString().split("T")[0]!;
 
-  const accounts = await getAccountIdMap(supabase, ["1000", "1120", "1210", "1230", "2000", "2060", "2100", "6900"]);
+  const [accounts, { data: priorFund }, { data: drawInvoiceDetails, error: invErr }] = await Promise.all([
+    getAccountIdMap(supabase, ["1000", "1120", "1210", "1230", "2000", "2060", "2100", "6900"]),
+    // Retry guard (also enforced inside fund_draw_apply): never double-post.
+    supabase
+      .from("journal_entries")
+      .select("id")
+      .eq("reference", drawFundReference(drawId))
+      .eq("status", "posted")
+      .limit(1),
+    supabase
+      .from("draw_invoices")
+      .select(`
+        invoice_id,
+        invoices (
+          id, amount, vendor, vendor_id, invoice_number, project_id, wip_ap_posted, status,
+          projects ( project_type )
+        )
+      `)
+      .eq("draw_id", drawId),
+  ]);
 
   const acct1000 = accounts.get("1000");
   const acct1120 = accounts.get("1120");
@@ -587,504 +608,125 @@ export async function fundDraw(drawId: string): Promise<{ error?: string }> {
   const acct1230 = accounts.get("1230");
   const acct2000 = accounts.get("2000");
   const acct2060 = accounts.get("2060");
-  const acct6900 = accounts.get("6900");
-  const fallbackLoanPayableId = accounts.get("2100");
 
   // Missing GL accounts are a hard error — never silently skip a funding JE.
   if (!acct1000 || !acct1120 || !acct1210 || !acct1230 || !acct2000 || !acct2060) {
     return { error: "Required GL accounts (1000, 1120, 1210, 1230, 2000, 2060) not found. Check chart of accounts." };
   }
-
-  // Retry guard: if a prior funding attempt posted JEs but crashed before the
-  // status flip, re-running would double-post and double-increment loan
-  // balances. Surface it instead of retrying blind.
-  const { data: priorFund } = await supabase
-    .from("journal_entries")
-    .select("id")
-    .eq("reference", `DRAW-FUND-${drawId.slice(0, 8)}`)
-    .eq("status", "posted")
-    .limit(1);
   if (priorFund && priorFund.length > 0) {
     return { error: "A funding journal entry already exists for this draw — review the GL before retrying." };
   }
+  if (invErr) return { error: invErr.message };
 
-  // Claim: submitted → funding (race-safe; the losing concurrent call gets 0 rows)
-  const { data: claimedDraw, error: claimErr } = await supabase
-    .from("loan_draws")
-    .update({ status: "funding" })
-    .eq("id", drawId)
-    .eq("status", "submitted")
-    .select("id");
-
-  if (claimErr) return { error: claimErr.message };
-  if (!claimedDraw || claimedDraw.length === 0) {
-    return { error: "Draw is no longer in submitted status — another request may be funding it." };
-  }
-
-  // Reverts the claim so the user can retry from 'submitted' after a failure.
-  const revertClaim = async () => {
-    await supabase
-      .from("loan_draws")
-      .update({ status: "submitted" })
-      .eq("id", drawId)
-      .eq("status", "funding");
-  };
-
-  // Load all invoices in this draw (needed for both WIP/AP and loan balance update)
-  const { data: drawInvoiceDetails } = await supabase
-    .from("draw_invoices")
-    .select(`
-      invoice_id,
-      invoices (
-        id, amount, vendor, invoice_number, project_id, wip_ap_posted,
-        projects ( project_type )
-      )
-    `)
-    .eq("draw_id", drawId);
-
-  // Load line items for all invoices in this draw — used to split amounts
-  // across projects (and thus loans) for multi-project invoices.
-  const allInvoiceIds = (drawInvoiceDetails ?? [])
-    .map((di) => (di.invoices as { id: string } | null)?.id)
-    .filter(Boolean) as string[];
-  type DrawLineItem = {
-    invoice_id: string;
-    project_id: string | null;
+  type InvDetail = {
+    id: string;
     amount: number | null;
+    vendor: string | null;
+    vendor_id: string | null;
+    invoice_number: string | null;
+    project_id: string | null;
+    wip_ap_posted: boolean | null;
+    status: string | null;
+    projects: { project_type: string } | null;
   };
-  const lineItemsByInvoice = new Map<string, DrawLineItem[]>();
-  if (allInvoiceIds.length > 0) {
-    const { data: liRows } = await supabase
-      .from("invoice_line_items")
-      .select("invoice_id, project_id, amount")
-      .in("invoice_id", allInvoiceIds);
-    for (const li of (liRows ?? []) as DrawLineItem[]) {
-      if (!lineItemsByInvoice.has(li.invoice_id)) lineItemsByInvoice.set(li.invoice_id, []);
-      lineItemsByInvoice.get(li.invoice_id)!.push(li);
-    }
-  }
-
-  // Build per-project amount totals from line items where available, otherwise
-  // fall back to the invoice's header project. This is the source of truth
-  // for loan balance JE credits and loans.current_balance updates.
-  const projectAmountsForLoan = new Map<string, number>();
-  let untiedAmount = 0; // amount with no project (header null AND no line-item project)
+  const invoices: FundingInvoice[] = [];
   for (const di of drawInvoiceDetails ?? []) {
-    const inv = di.invoices as { id: string; project_id: string | null; amount: number | null } | null;
-    if (!inv || !inv.amount) continue;
-    const lineItems = lineItemsByInvoice.get(inv.id) ?? [];
-    if (lineItems.length > 0) {
-      for (const li of lineItems) {
-        const amt = li.amount ?? 0;
-        if (amt === 0) continue;
-        const pid = li.project_id ?? inv.project_id ?? null;
-        if (pid) {
-          projectAmountsForLoan.set(pid, (projectAmountsForLoan.get(pid) ?? 0) + amt);
-        } else {
-          untiedAmount += amt;
-        }
-      }
-    } else if (inv.project_id) {
-      projectAmountsForLoan.set(
-        inv.project_id,
-        (projectAmountsForLoan.get(inv.project_id) ?? 0) + inv.amount
-      );
-    } else {
-      untiedAmount += inv.amount;
-    }
+    const inv = di.invoices as InvDetail | null;
+    if (!inv) continue;
+    invoices.push({
+      id: inv.id,
+      amount: inv.amount,
+      vendor: inv.vendor,
+      vendor_id: inv.vendor_id,
+      invoice_number: inv.invoice_number,
+      project_id: inv.project_id,
+      project_type: inv.projects?.project_type ?? null,
+      wip_ap_posted: inv.wip_ap_posted,
+      status: inv.status,
+    });
   }
 
-  if (acct1000 && acct1120) {
-    // Cash and 1120 are company-level (not project-specific) — project_id: null
-    const cashResult = await postJournalEntry(
-      supabase,
-      {
-        entry_date: today,
-        reference: `DRAW-FUND-${drawId.slice(0, 8)}`,
-        description: `Draw funded — ${displayName} — ${lenderName}`,
-        status: "posted",
-        source_type: "loan_draw",
-        source_id: draw.id,
-        user_id: user!.id,
-      },
-      [
-        {
-          account_id: acct1000,
-          project_id: null,
-          description: `Cash received — ${displayName} — ${lenderName}`,
-          debit: draw.total_amount,
-          credit: 0,
-        },
-        {
-          account_id: acct1120,
-          project_id: null,
-          description: `Clear Due from Lender — ${displayName} — ${lenderName}`,
-          debit: 0,
-          credit: draw.total_amount,
-        },
-      ]
-    );
-
-    if (cashResult.error) {
-      await revertClaim();
-      return { error: `Cash JE posting failed: ${cashResult.error}` };
-    }
-  }
-
-  // Step 3b: Clear Draws Pending Funding (2060) → per-loan Loan Payable (220x)
-  // Per-line-item project allocation (projectAmountsForLoan computed above):
-  // each project's share credits that project's specific COA account. This is
-  // when the loan balance legitimately increases. Multi-project invoices split
-  // correctly across loans.
-  if (acct2060 && drawInvoiceDetails && drawInvoiceDetails.length > 0) {
-    // Look up per-loan COA accounts for these projects
-    const pIds = [...projectAmountsForLoan.keys()];
-    const loanCOAMap = new Map<string, string>(); // project_id → coa_account_id
-    if (pIds.length > 0 && draw.lender_id) {
-      const { data: loanRows } = await supabase
-        .from("loans")
-        .select("project_id, coa_account_id")
-        .eq("lender_id", draw.lender_id)
-        .in("project_id", pIds)
-        .eq("status", "active");
-      for (const loan of loanRows ?? []) {
-        if (loan.project_id && loan.coa_account_id) {
-          loanCOAMap.set(loan.project_id, loan.coa_account_id);
-        }
-      }
-    }
-
-    // Group credited amounts by COA account (unmapped → fallback 2100)
-    const coaAmounts = new Map<string, number>();
-    let unmapped = untiedAmount;
-    for (const [pId, amt] of projectAmountsForLoan) {
-      const coaId = loanCOAMap.get(pId);
-      if (coaId) {
-        coaAmounts.set(coaId, (coaAmounts.get(coaId) ?? 0) + amt);
-      } else {
-        unmapped += amt;
-      }
-    }
-    if (unmapped > 0 && fallbackLoanPayableId) {
-      coaAmounts.set(fallbackLoanPayableId, (coaAmounts.get(fallbackLoanPayableId) ?? 0) + unmapped);
-    }
-
-    if (coaAmounts.size > 0) {
-      const loanJeLines: {
-        account_id: string;
-        project_id: string | null;
-        description: string;
-        debit: number;
-        credit: number;
-      }[] = [
-        // Single debit: clear the Draws Pending Funding account
-        {
-          account_id: acct2060,
-          project_id: null,
-          description: `Clear Draws Pending Funding — ${displayName} — ${lenderName}`,
-          debit: draw.total_amount,
-          credit: 0,
-        },
-      ];
-      // Per-loan credits to each specific loan payable account
-      for (const [coaId, creditAmount] of coaAmounts) {
-        loanJeLines.push({
-          account_id: coaId,
-          project_id: null,
-          description: `Loan Payable — ${displayName} — ${lenderName}`,
-          debit: 0,
-          credit: creditAmount,
-        });
-      }
-      const loanResult = await postJournalEntry(
-        supabase,
-        {
-          entry_date: today,
-          reference: `DRAW-LOAN-${drawId.slice(0, 8)}`,
-          description: `Loan balance recognized — ${displayName} — ${lenderName}`,
-          status: "posted",
-          source_type: "loan_draw",
-          source_id: draw.id,
-          user_id: user!.id,
-        },
-        loanJeLines
-      );
-      if (loanResult.error) {
-        await revertClaim();
-        return { error: `Loan JE posting failed: ${loanResult.error}` };
-      }
-    }
-  }
-
-  // Step 3d: Post WIP/AP JEs — skip invoices that already had WIP/AP posted at approval
-  // (wip_ap_posted = true means approveInvoice already handled it).
-  // Now reads line items per invoice to get per-project WIP account mapping.
-  if (acct1210 && acct1230 && acct2000) {
-    type InvDetail = {
-      id: string;
-      amount: number | null;
-      vendor: string | null;
-      invoice_number: string | null;
-      project_id: string | null;
-      wip_ap_posted: boolean | null;
-      projects: { project_type: string } | null;
-    };
-
-    const wipLines: {
-      account_id: string;
-      project_id: string | null;
-      description: string;
-      debit: number;
-      credit: number;
-    }[] = [];
-    let totalWip = 0;
-    const newlyPostedInvoiceIds: string[] = [];
-
-    // Collect invoice IDs that need WIP posting
-    const needsWipInvoiceIds: string[] = [];
-    for (const di of drawInvoiceDetails ?? []) {
-      const inv = di.invoices as InvDetail | null;
-      if (!inv || !inv.amount) continue;
-      if (inv.wip_ap_posted) continue;
-      needsWipInvoiceIds.push(inv.id);
-      newlyPostedInvoiceIds.push(inv.id);
-    }
-
-    // Load line items for invoices that need WIP posting
-    if (needsWipInvoiceIds.length > 0) {
-      const { data: drawLineItems } = await supabase
+  // Line items split each invoice across projects (and thus loans / WIP accounts).
+  const { data: liRows, error: liErr } = await fetchInChunks(
+    invoices.map((inv) => inv.id),
+    (ids) =>
+      supabase
         .from("invoice_line_items")
         .select("invoice_id, amount, project_id, projects ( project_type )")
-        .in("invoice_id", needsWipInvoiceIds);
+        .in("invoice_id", ids)
+  );
+  if (liErr) return { error: liErr.message };
+  const lineItems: FundingLineItem[] = liRows.map((li) => ({
+    invoice_id: li.invoice_id,
+    project_id: li.project_id,
+    project_type: (li.projects as { project_type: string } | null)?.project_type ?? null,
+    amount: li.amount,
+  }));
 
-      // Index line items by invoice_id for fallback detection
-      const lineItemsForWip = new Map<string, typeof drawLineItems>();
-      for (const li of drawLineItems ?? []) {
-        if (!lineItemsForWip.has(li.invoice_id)) lineItemsForWip.set(li.invoice_id, []);
-        lineItemsForWip.get(li.invoice_id)!.push(li);
-      }
-
-      // Build debit lines from line items (per project), with fallback for
-      // invoices that have no line items in invoice_line_items.
-      for (const invId of needsWipInvoiceIds) {
-        const parentDi = (drawInvoiceDetails ?? []).find(d => (d.invoices as InvDetail | null)?.id === invId);
-        const parentInv = parentDi?.invoices as InvDetail | null;
-        const invLabel = parentInv ? [parentInv.vendor, parentInv.invoice_number].filter(Boolean).join(" — Inv #") : "Construction cost";
-
-        const items = lineItemsForWip.get(invId) ?? [];
-        if (items.length > 0) {
-          // Use line items
-          for (const li of items) {
-            if (!li.amount || li.amount <= 0) continue;
-            const projType = (li.projects as { project_type: string } | null)?.project_type ?? null;
-            const isLandDev = projType === "land_development";
-            const debitAcctId = !li.project_id ? (acct6900 ?? acct1210) : (isLandDev ? acct1230 : acct1210);
-
-            wipLines.push({
-              account_id: debitAcctId,
-              project_id: li.project_id ?? null,
-              description: invLabel,
-              debit: li.amount,
-              credit: 0,
-            });
-          }
-        } else if (parentInv && parentInv.amount) {
-          // Fallback: no line items — use header amount/project/type
-          const projType = parentInv.projects?.project_type ?? null;
-          const isLandDev = projType === "land_development";
-          const debitAcctId = !parentInv.project_id
-            ? (acct6900 ?? acct1210)
-            : (isLandDev ? acct1230 : acct1210);
-
-          wipLines.push({
-            account_id: debitAcctId,
-            project_id: parentInv.project_id ?? null,
-            description: invLabel,
-            debit: parentInv.amount,
-            credit: 0,
-          });
-        }
-      }
-    }
-
-    // Compute totalWip from the actual debit lines to ensure debits = credits
-    totalWip = wipLines.reduce((s, l) => s + l.debit, 0);
-
-    if (wipLines.length > 0 && totalWip > 0) {
-      const wipResult = await postJournalEntry(
-        supabase,
-        {
-          entry_date: today,
-          reference: `DRAW-WIP-${drawId.slice(0, 8)}`,
-          description: `Construction costs — ${displayName} — ${lenderName}`,
-          status: "posted",
-          source_type: "loan_draw",
-          source_id: draw.id,
-          user_id: user!.id,
-        },
-        [
-          ...wipLines,
-          {
-            account_id: acct2000,
-            project_id: null,
-            description: `Accounts Payable — ${displayName} — ${lenderName}`,
-            debit: 0,
-            credit: totalWip,
-          },
-        ]
-      );
-
-      if (wipResult.error) {
-        await revertClaim();
-        return { error: `WIP/AP JE posting failed: ${wipResult.error}` };
-      }
-      // Mark these invoices so they won't be double-posted if touched again
-      if (newlyPostedInvoiceIds.length > 0) {
-        const { error: flagErr } = await supabase
-          .from("invoices")
-          .update({ wip_ap_posted: true })
-          .in("id", newlyPostedInvoiceIds);
-        if (flagErr) {
-          await revertClaim();
-          return { error: `Failed to flag invoices as posted: ${flagErr.message}` };
-        }
-      }
-    }
+  // Active loans from this lender on every project the draw touches.
+  const projectIds = [
+    ...new Set(
+      [...invoices.map((inv) => inv.project_id), ...lineItems.map((li) => li.project_id)].filter(
+        (id): id is string => !!id
+      )
+    ),
+  ];
+  let loans: FundingLoan[] = [];
+  if (draw.lender_id && projectIds.length > 0) {
+    const { data: loanRows, error: loanErr } = await supabase
+      .from("loans")
+      .select("id, project_id, coa_account_id")
+      .eq("lender_id", draw.lender_id)
+      .in("project_id", projectIds)
+      .eq("status", "active");
+    if (loanErr) return { error: loanErr.message };
+    loans = loanRows ?? [];
   }
 
-  // Step 3e: Update each loan's current_balance by the funded amount per
-  // project (sourced from line items so multi-project invoices split correctly).
-  if (draw.lender_id && projectAmountsForLoan.size > 0) {
-    for (const [projectId, fundedAmt] of projectAmountsForLoan) {
-      const { data: loan } = await supabase
-        .from("loans")
-        .select("id, current_balance")
-        .eq("project_id", projectId)
-        .eq("lender_id", draw.lender_id)
-        .eq("status", "active")
-        .maybeSingle();
+  const { plan, error: planErr } = buildFundingPlan({
+    draw: { id: draw.id, total_amount: draw.total_amount },
+    displayName,
+    lenderName,
+    entryDate: today,
+    userId: user.id,
+    accounts: {
+      cash: acct1000,
+      dueFromLender: acct1120,
+      constructionWip: acct1210,
+      cipLand: acct1230,
+      accountsPayable: acct2000,
+      drawsPendingFunding: acct2060,
+      gaExpense: accounts.get("6900") ?? null,
+      fallbackLoanPayable: accounts.get("2100") ?? null,
+    },
+    invoices,
+    lineItems,
+    loans,
+  });
+  if (planErr || !plan) return { error: planErr ?? "Could not build the funding plan" };
 
-      if (loan) {
-        const { error: balErr } = await supabase
-          .from("loans")
-          .update({ current_balance: (loan.current_balance ?? 0) + fundedAmt })
-          .eq("id", loan.id);
-        if (balErr) {
-          await revertClaim();
-          return { error: `Failed to update loan balance: ${balErr.message}` };
-        }
-      }
-    }
-  }
-
-  // Step 3f: Lock invoices in this draw (mark pending_draw = false to prevent re-draw).
-  // Done after JEs post successfully so a JE failure leaves pending_draw alone and
-  // the user can retry fundDraw without manually re-flagging invoices.
-  const lockIds = (drawInvoiceDetails ?? [])
-    .map((di) => (di.invoices as { id: string } | null)?.id)
-    .filter(Boolean) as string[];
-  if (lockIds.length > 0) {
-    const { error: lockErr } = await supabase
-      .from("invoices")
-      .update({ pending_draw: false })
-      .in("id", lockIds);
-    if (lockErr) {
-      await revertClaim();
-      return { error: `Failed to lock invoices: ${lockErr.message}` };
-    }
-  }
-
-  // Step 4: Create vendor_payment records (one per vendor) so the user can
-  // write individual checks and mark them paid.
-  const { data: allDrawInvoices } = await supabase
-    .from("draw_invoices")
-    .select(`invoice_id, invoices ( id, vendor, vendor_id, amount, status )`)
-    .eq("draw_id", drawId);
-
-  type VendorGroup = {
-    vendor_id: string | null;
-    vendor_name: string;
-    amount: number;
-    invoice_ids: string[];
-  };
-
-  const vendorMap = new Map<string, VendorGroup>();
-  for (const di of allDrawInvoices ?? []) {
-    const inv = di.invoices as {
-      id: string;
-      vendor: string | null;
-      vendor_id: string | null;
-      amount: number | null;
-      status: string | null;
-    } | null;
-    if (!inv) continue;
-    // Invoices already paid out of pocket (released/cleared) are reimbursements —
-    // the draw repays the builder, not the vendor, so no check is owed.
-    if (inv.status === "released" || inv.status === "cleared") continue;
-    // Key by vendor_id when available, otherwise by name to group correctly.
-    const key = inv.vendor_id ?? `name:${inv.vendor ?? "Unknown"}`;
-    if (!vendorMap.has(key)) {
-      vendorMap.set(key, {
-        vendor_id: inv.vendor_id ?? null,
-        vendor_name: inv.vendor ?? "Unknown Vendor",
-        amount: 0,
-        invoice_ids: [],
-      });
-    }
-    const g = vendorMap.get(key)!;
-    g.amount += inv.amount ?? 0;
-    g.invoice_ids.push(inv.id);
-  }
-
-  for (const [, group] of vendorMap) {
-    const { data: vp, error: vpInsertErr } = await supabase
-      .from("vendor_payments")
-      .insert({
-        draw_id: drawId,
-        vendor_id: group.vendor_id,
-        vendor_name: group.vendor_name,
-        amount: group.amount,
-        status: "pending",
-      })
-      .select("id")
-      .single();
-
-    if (vpInsertErr || !vp) {
-      await revertClaim();
-      return { error: `Failed to create vendor payment record for ${group.vendor_name}: ${vpInsertErr?.message ?? "unknown error"}` };
-    }
-
-    const { error: vpiErr } = await supabase
-      .from("vendor_payment_invoices")
-      .insert(
-        group.invoice_ids.map((invoice_id) => ({
-          vendor_payment_id: vp.id,
-          invoice_id,
-        }))
-      );
-    if (vpiErr) {
-      await revertClaim();
-      return { error: `Failed to link invoices to vendor payment for ${group.vendor_name}: ${vpiErr.message}` };
-    }
-  }
-
-  // Final commit: flip 'funding' → 'funded'. If every invoice in the draw was
-  // already paid out of pocket (a pure reimbursement draw), there are no vendor
-  // checks to write, so the draw is fully settled — close it straight to 'paid'.
-  const finalStatus = vendorMap.size === 0 ? "paid" : "funded";
-  const { data: flipped, error: flipErr } = await supabase
-    .from("loan_draws")
-    .update({ status: finalStatus })
-    .eq("id", drawId)
-    .eq("status", "funding")
-    .select("id");
-
-  if (flipErr) return { error: `Funding complete but status flip failed: ${flipErr.message}` };
-  if (!flipped || flipped.length === 0) {
-    return {
-      error: "Draw status changed during funding — review GL before taking further action",
-    };
-  }
+  const { error: applyErr } = await supabase.rpc("fund_draw_apply", {
+    p_draw_id: drawId,
+    p_fund_reference: drawFundReference(drawId),
+    p_journal_entries: plan.journalEntries.map((je) => ({
+      ...je.header,
+      lines: je.lines.map((l) => ({
+        account_id: l.account_id,
+        project_id: l.project_id ?? null,
+        cost_code_id: l.cost_code_id ?? null,
+        loan_id: l.loan_id ?? null,
+        description: l.description ?? null,
+        debit: l.debit || 0,
+        credit: l.credit || 0,
+      })),
+    })),
+    p_loan_increments: plan.loanIncrements,
+    p_wip_posted_invoice_ids: plan.wipPostedInvoiceIds,
+    p_lock_invoice_ids: plan.lockInvoiceIds,
+    p_vendor_payments: plan.vendorPayments,
+    p_final_status: plan.finalStatus,
+  });
+  if (applyErr) return { error: `Funding failed — nothing was posted: ${applyErr.message}` };
 
   revalidateAfterJournalEntry({ drawId });
   return {};
