@@ -82,3 +82,21 @@ export async function fetchInChunks<Id, T>(
   }
   return { data: rows, error: null };
 }
+
+/**
+ * Run an async step for every item, `size` at a time. Use for independent
+ * per-row writes (one UPDATE per row with different values) that would
+ * otherwise wait on each other in a `for … await` loop. Results keep the
+ * input order. Not for steps that must happen in sequence.
+ */
+export async function mapInBatches<T, R>(
+  items: readonly T[],
+  size: number,
+  step: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  for (const [batchIndex, batch] of chunk(items, size).entries()) {
+    results.push(...(await Promise.all(batch.map((item, i) => step(item, batchIndex * size + i)))));
+  }
+  return results;
+}

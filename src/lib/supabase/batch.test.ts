@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { chunk, fetchAll, fetchInChunks } from "./batch";
+import { chunk, fetchAll, fetchInChunks, mapInBatches } from "./batch";
 
 describe("chunk", () => {
   it("splits into groups of the given size", () => {
@@ -90,5 +90,25 @@ describe("fetchInChunks", () => {
     const query = vi.fn(async () => ({ data: null, error: { message: "Bad Request" } }));
     const { error } = await fetchInChunks(["a"], query);
     expect(error).toEqual({ message: "Bad Request" });
+  });
+});
+
+describe("mapInBatches", () => {
+  it("keeps input order and never runs more than the batch size at once", async () => {
+    let running = 0;
+    let peak = 0;
+    const results = await mapInBatches([5, 1, 4, 2, 3, 6, 7], 3, async (n, index) => {
+      running++;
+      peak = Math.max(peak, running);
+      await new Promise((r) => setTimeout(r, n));
+      running--;
+      return `${index}:${n}`;
+    });
+    expect(results).toEqual(["0:5", "1:1", "2:4", "3:2", "4:3", "5:6", "6:7"]);
+    expect(peak).toBe(3);
+  });
+
+  it("returns nothing for an empty list", async () => {
+    expect(await mapInBatches([], 5, async () => 1)).toEqual([]);
   });
 });

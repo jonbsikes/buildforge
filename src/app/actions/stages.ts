@@ -1,5 +1,6 @@
 "use server";
 
+import { mapInBatches } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import { requireEditor } from "@/lib/auth";
 import {
@@ -93,22 +94,29 @@ export async function resetSchedule(
   // leave the schedule partially reset with no signal to the user.
   const failures: Array<{ stage: number; op: "update" | "insert"; message: string }> = [];
 
-  for (const s of stages) {
-    const existingId = existingMap.get(s.stage_number);
+  const toUpdate = stages.filter((s) => existingMap.has(s.stage_number));
+  const toInsert = stages.filter((s) => !existingMap.has(s.stage_number));
 
-    if (existingId) {
-      const { error } = await supabase
-        .from("build_stages")
-        .update({
-          planned_start_date: s.planned_start_date,
-          planned_end_date:   s.planned_end_date,
-          track:              s.track,
-          stage_name:         s.stage_name,
-        })
-        .eq("id", existingId);
-      if (error) failures.push({ stage: s.stage_number, op: "update", message: error.message });
-    } else {
-      const { error } = await supabase.from("build_stages").insert({
+  // Each existing stage gets different dates, so it needs its own UPDATE —
+  // but they are independent, so run them ten at a time instead of one by one
+  // (a home has 54 stages).
+  await mapInBatches(toUpdate, 10, async (s) => {
+    const { error } = await supabase
+      .from("build_stages")
+      .update({
+        planned_start_date: s.planned_start_date,
+        planned_end_date:   s.planned_end_date,
+        track:              s.track,
+        stage_name:         s.stage_name,
+      })
+      .eq("id", existingMap.get(s.stage_number)!);
+    if (error) failures.push({ stage: s.stage_number, op: "update", message: error.message });
+  });
+
+  // Missing stages go in with a single INSERT.
+  if (toInsert.length > 0) {
+    const { error } = await supabase.from("build_stages").insert(
+      toInsert.map((s) => ({
         project_id:          projectId,
         stage_number:        s.stage_number,
         stage_name:          s.stage_name,
@@ -118,10 +126,14 @@ export async function resetSchedule(
         planned_end_date:    s.planned_end_date,
         baseline_start_date: s.baseline_start_date,
         baseline_end_date:   s.baseline_end_date,
-      });
-      if (error) failures.push({ stage: s.stage_number, op: "insert", message: error.message });
+      }))
+    );
+    if (error) {
+      for (const s of toInsert) failures.push({ stage: s.stage_number, op: "insert", message: error.message });
     }
   }
+
+  failures.sort((x, y) => x.stage - y.stage);
 
   if (failures.length > 0) {
     for (const f of failures) {

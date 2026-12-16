@@ -1,6 +1,6 @@
 "use server";
 
-import { fetchInChunks } from "@/lib/supabase/batch";
+import { fetchInChunks, mapInBatches } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import { requireAdmin } from "@/lib/auth";
 import crypto from "crypto";
@@ -285,7 +285,7 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
     );
 
     if (vpMatches) {
-      for (const txn of checkTxns) {
+      await mapInBatches(checkTxns, 5, async (txn) => {
         const vp = vpMatches.find(
           (v) => v.check_number === txn.check_ref && Math.abs(v.amount - txn.debit) < 0.01
         );
@@ -306,7 +306,7 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
           matchedIds.add(txn.id);
           matched++;
         }
-      }
+      });
     }
 
     // Also try matching directly against invoices that have check_number set
@@ -323,7 +323,7 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
       );
 
       if (invoiceMatches) {
-        for (const txn of stillUnmatched) {
+        await mapInBatches(stillUnmatched, 5, async (txn) => {
           const inv = invoiceMatches.find((i) => {
             const amt = (i.total_amount ?? i.amount ?? 0) as number;
             return i.check_number === txn.check_ref && Math.abs(amt - txn.debit) < 0.01;
@@ -340,7 +340,7 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
             matchedIds.add(txn.id);
             matched++;
           }
-        }
+        });
       }
     }
   }
@@ -349,9 +349,9 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
   const loanAdvances = unmatched.filter((t) => t.category === "loan_advance");
   if (loanAdvances.length > 0) {
     // Extract loan note numbers from descriptions
-    for (const txn of loanAdvances) {
+    await mapInBatches(loanAdvances, 5, async (txn) => {
       const noteMatch = txn.description.match(/Note#?\s*(\d+)/i);
-      if (!noteMatch) continue;
+      if (!noteMatch) return;
       const noteNum = noteMatch[1];
 
       // Find the loan by loan_number
@@ -398,16 +398,16 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
             .eq("id", txn.id);
         }
       }
-    }
+    });
   }
 
   // ---- Match interest payments ----
   const interestPayments = unmatched.filter((t) => t.category === "interest_payment");
   if (interestPayments.length > 0) {
-    for (const txn of interestPayments) {
+    await mapInBatches(interestPayments, 5, async (txn) => {
       // Extract loan number from description
       const loanMatch = txn.description.match(/(?:XXXXXX|LN#|Note#?)(\d+)/i);
-      if (!loanMatch) continue;
+      if (!loanMatch) return;
       const loanRef = loanMatch[1];
 
       // Escape PostgREST ilike wildcards so a stray % / _ from the
@@ -420,7 +420,7 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
         .select("id, loan_number")
         .ilike("loan_number", `%${safeLoanRef}`);
 
-      if (!loans || loans.length === 0) continue;
+      if (!loans || loans.length === 0) return;
 
       // Multiple loans match — ambiguous; skip auto-match and annotate.
       // Picking loans[0] is order-undefined and gave wrong attributions.
@@ -431,7 +431,7 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
             notes: `Ambiguous interest payment — ${loans.length} loans match "${loanRef}". Match manually.`,
           })
           .eq("id", txn.id);
-        continue;
+        return;
       }
 
       // Find matching JE (interest accrual) near this date
@@ -464,7 +464,7 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
           })
           .eq("id", txn.id);
       }
-    }
+    });
   }
 
   return { matched };
