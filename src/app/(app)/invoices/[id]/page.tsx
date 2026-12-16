@@ -36,101 +36,92 @@ export default async function InvoiceDetailPage({ params }: Props) {
 
   if (!invoice) notFound();
 
-  // Available vendor credits + applied credits on this invoice — passed to
-  // InvoiceDetailActions so the Issue Check form can offer credit application
-  // (auto-pre-selected oldest first, with manual override).
-  let availableCredits: Array<{
-    id: string;
-    credit_date: string;
-    credit_number: string | null;
-    amount: number;
-    applied_amount: number;
-    remaining: number;
-    reason: string | null;
-  }> = [];
-  if (invoice.vendor_id && (invoice.status === "approved" || invoice.status === "pending_review")) {
-    const { data: openCredits } = await supabase
-      .from("vendor_credits")
-      .select("id, credit_date, credit_number, amount, applied_amount, reason")
-      .eq("vendor_id", invoice.vendor_id as string)
-      .eq("status", "available")
-      .order("credit_date", { ascending: true });
-    availableCredits = (openCredits ?? [])
-      .map((c) => ({
-        id: c.id as string,
-        credit_date: c.credit_date as string,
-        credit_number: (c.credit_number as string | null) ?? null,
-        amount: Number(c.amount),
-        applied_amount: Number(c.applied_amount ?? 0),
-        remaining: Number(c.amount) - Number(c.applied_amount ?? 0),
-        reason: (c.reason as string | null) ?? null,
-      }))
-      .filter((c) => c.remaining > 0.005);
-  }
+  // Everything below depends only on the invoice row just loaded, so the
+  // lookups run together instead of one after another.
+  const wantsOpenCredits =
+    !!invoice.vendor_id && (invoice.status === "approved" || invoice.status === "pending_review");
+  const wantsAppliedCredits = invoice.status === "released" || invoice.status === "cleared";
 
-  let appliedCredits: Array<{
-    id: string;
-    amount_applied: number;
-    credit_date: string;
-    credit_number: string | null;
-  }> = [];
-  if (invoice.status === "released" || invoice.status === "cleared") {
-    const { data: apps } = await supabase
-      .from("credit_applications")
-      .select("id, amount_applied, vendor_credits ( credit_date, credit_number )")
-      .eq("invoice_id", id);
-    appliedCredits = (apps ?? []).map((a) => {
-      const vc = (a as { vendor_credits: { credit_date: string; credit_number: string | null } | null }).vendor_credits;
-      return {
-        id: (a as { id: string }).id,
-        amount_applied: Number((a as { amount_applied: number }).amount_applied),
-        credit_date: vc?.credit_date ?? "",
-        credit_number: vc?.credit_number ?? null,
-      };
-    });
-  }
+  const [openCreditsResult, appliedCreditsResult, lineItemsResult, isInFundedDraw, signedFileUrl] =
+    await Promise.all([
+      // Available vendor credits — passed to InvoiceDetailActions so the Issue
+      // Check form can offer credit application (auto-pre-selected oldest
+      // first, with manual override).
+      wantsOpenCredits
+        ? supabase
+            .from("vendor_credits")
+            .select("id, credit_date, credit_number, amount, applied_amount, reason")
+            .eq("vendor_id", invoice.vendor_id as string)
+            .eq("status", "available")
+            .order("credit_date", { ascending: true })
+        : null,
+      // Credits already applied to this invoice
+      wantsAppliedCredits
+        ? supabase
+            .from("credit_applications")
+            .select("id, amount_applied, vendor_credits ( credit_date, credit_number )")
+            .eq("invoice_id", id)
+        : null,
+      supabase
+        .from("invoice_line_items")
+        .select("id, cost_code, description, amount, project_id, projects ( name )")
+        .eq("invoice_id", id)
+        .order("created_at"),
+      // Locked in a funded draw?
+      (async () => {
+        const { data: drawLinks } = await supabase
+          .from("draw_invoices")
+          .select("draw_id")
+          .eq("invoice_id", id);
+        const drawIds = (drawLinks ?? []).map((l) => l.draw_id);
+        if (drawIds.length === 0) return false;
+        const { data: funded } = await supabase
+          .from("loan_draws")
+          .select("id")
+          .in("id", drawIds)
+          .eq("status", "funded")
+          .limit(1);
+        return (funded?.length ?? 0) > 0;
+      })(),
+      // 1-hour signed URL for the stored invoice file
+      (async () => {
+        if (!invoice.file_path) return null;
+        const { data: signed } = await supabase.storage
+          .from("invoices")
+          .createSignedUrl(invoice.file_path, 3600);
+        return signed?.signedUrl ?? null;
+      })(),
+    ]);
 
-  const [lineItemsResult, drawLinksResult] = await Promise.all([
-    supabase
-      .from("invoice_line_items")
-      .select("id, cost_code, description, amount, project_id, projects ( name )")
-      .eq("invoice_id", id)
-      .order("created_at"),
-    supabase
-      .from("draw_invoices")
-      .select("draw_id")
-      .eq("invoice_id", id),
-  ]);
+  const availableCredits = (openCreditsResult?.data ?? [])
+    .map((c) => ({
+      id: c.id as string,
+      credit_date: c.credit_date as string,
+      credit_number: (c.credit_number as string | null) ?? null,
+      amount: Number(c.amount),
+      applied_amount: Number(c.applied_amount ?? 0),
+      remaining: Number(c.amount) - Number(c.applied_amount ?? 0),
+      reason: (c.reason as string | null) ?? null,
+    }))
+    .filter((c) => c.remaining > 0.005);
+
+  const appliedCredits = (appliedCreditsResult?.data ?? []).map((a) => {
+    const vc = a.vendor_credits as { credit_date: string; credit_number: string | null } | null;
+    return {
+      id: a.id,
+      amount_applied: Number(a.amount_applied),
+      credit_date: vc?.credit_date ?? "",
+      credit_number: vc?.credit_number ?? null,
+    };
+  });
 
   const lineItems = lineItemsResult.data;
-  const drawIds = (drawLinksResult.data ?? []).map((l) => l.draw_id);
-
-  // Check if locked in a funded draw
-  let isInFundedDraw = false;
-  if (drawIds.length > 0) {
-    const { data: funded } = await supabase
-      .from("loan_draws")
-      .select("id")
-      .in("id", drawIds)
-      .eq("status", "funded")
-      .limit(1);
-    isInFundedDraw = (funded?.length ?? 0) > 0;
-  }
 
   const project = invoice.projects as { id: string; name: string } | null;
   type ContractRef = { id: string; amount: number; status: string; cost_codes: { code: string; name: string } | null };
   const linkedContract = invoice.contracts as ContractRef | null;
   const isLowConf = invoice.ai_confidence === "low";
   const lineTotal = (lineItems ?? []).reduce((s, li) => s + (li.amount ?? 0), 0);
-
-  // Generate a 1-hour signed URL for the stored invoice file
-  let signedFileUrl: string | null = null;
-  if (invoice.file_path) {
-    const { data: signed } = await supabase.storage
-      .from("invoices")
-      .createSignedUrl(invoice.file_path, 3600);
-    signedFileUrl = signed?.signedUrl ?? null;
-  }
 
   const fileExt = invoice.file_name?.split(".").pop()?.toLowerCase() ?? "";
   const isImage = ["jpg", "jpeg", "png", "gif", "webp"].includes(fileExt);

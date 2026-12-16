@@ -43,33 +43,44 @@ export default async function DrawDetailPage({ params }: Props) {
   const { id } = await params;
   const supabase = await createClient();
 
-  const { data: draw } = await supabase
-    .from("loan_draws")
-    .select(`id, draw_number, draw_date, total_amount, status, notes, lender_id, created_at, contacts ( id, name )`)
-    .eq("id", id)
-    .single();
+  // The draw, its invoices, its journal entries and its vendor payments all
+  // key off the draw id alone — fetch them together instead of one by one.
+  const [
+    { data: draw },
+    { data: drawInvoices },
+    { data: journalEntries },
+    { data: vpRows },
+  ] = await Promise.all([
+    supabase
+      .from("loan_draws")
+      .select(`id, draw_number, draw_date, total_amount, status, notes, lender_id, created_at, contacts ( id, name )`)
+      .eq("id", id)
+      .single(),
+    supabase
+      .from("draw_invoices")
+      .select(`
+        id, invoice_id,
+        invoices (
+          id, vendor, invoice_number, invoice_date, due_date, amount, file_name,
+          project_id,
+          projects ( id, name, address ),
+          cost_codes ( code, name )
+        )
+      `)
+      .eq("draw_id", id),
+    supabase
+      .from("journal_entries")
+      .select("id, entry_date, reference, description, status, journal_entry_lines ( id, description, debit, credit, account_id, chart_of_accounts ( account_number, name ) )")
+      .eq("source_id", id)
+      .eq("status", "posted")
+      .order("entry_date", { ascending: true }),
+    supabase
+      .from("vendor_payments")
+      .select("id, status, payment_date")
+      .eq("draw_id", id),
+  ]);
 
   if (!draw) notFound();
-
-  const { data: drawInvoices } = await supabase
-    .from("draw_invoices")
-    .select(`
-      id, invoice_id,
-      invoices (
-        id, vendor, invoice_number, invoice_date, due_date, amount, file_name,
-        project_id,
-        projects ( id, name, address ),
-        cost_codes ( code, name )
-      )
-    `)
-    .eq("draw_id", id);
-
-  const { data: journalEntries } = await supabase
-    .from("journal_entries")
-    .select("id, entry_date, reference, description, status, journal_entry_lines ( id, description, debit, credit, account_id, chart_of_accounts ( account_number, name ) )")
-    .eq("source_id", id)
-    .eq("status", "posted")
-    .order("entry_date", { ascending: true });
 
   const lender = draw.contacts as { id: string; name: string } | null;
   const canEdit = draw.status !== "paid";
@@ -77,10 +88,6 @@ export default async function DrawDetailPage({ params }: Props) {
   // Vendor payment rows drive both the "has payments" check (legacy bulk
   // button vs per-vendor remittances) and the stepper's Paid-step caption
   // ("n of m checks cut" / latest payment date).
-  const { data: vpRows } = await supabase
-    .from("vendor_payments")
-    .select("id, status, payment_date")
-    .eq("draw_id", id);
   const vendorPaymentRows = vpRows ?? [];
   const hasVendorPayments = vendorPaymentRows.length > 0;
 

@@ -23,11 +23,18 @@ export default async function RemittancesPage({ params }: Props) {
   const { id } = await params;
   const supabase = await createClient();
 
-  const { data: draw } = await supabase
-    .from("loan_draws")
-    .select("id, draw_number, draw_date, status, notes, contacts(id, name)")
-    .eq("id", id)
-    .single();
+  const [{ data: draw }, { data: vendorPayments }] = await Promise.all([
+    supabase
+      .from("loan_draws")
+      .select("id, draw_number, draw_date, status, notes, contacts(id, name)")
+      .eq("id", id)
+      .single(),
+    supabase
+      .from("vendor_payments")
+      .select("id, vendor_id, vendor_name, amount, check_number, payment_date, status")
+      .eq("draw_id", id)
+      .order("vendor_name"),
+  ]);
 
   if (!draw) notFound();
   if (draw.status !== "funded" && draw.status !== "paid") {
@@ -37,12 +44,6 @@ export default async function RemittancesPage({ params }: Props) {
       </div>
     );
   }
-
-  const { data: vendorPayments } = await supabase
-    .from("vendor_payments")
-    .select("id, vendor_id, vendor_name, amount, check_number, payment_date, status")
-    .eq("draw_id", id)
-    .order("vendor_name");
 
   if (!vendorPayments || vendorPayments.length === 0) {
     return (
@@ -54,9 +55,20 @@ export default async function RemittancesPage({ params }: Props) {
 
   const vpIds = vendorPayments.map((vp) => vp.id);
 
-  const { data: links } = await supabase
-    .from("vendor_payment_invoices")
-    .select(`
+  // Fetch available vendor credits — informational, applied at payment time
+  const vendorIds = Array.from(
+    new Set(
+      vendorPayments
+        .map((vp) => vp.vendor_id)
+        .filter((v): v is string => !!v)
+    )
+  );
+
+  // Invoice links and vendor credits are independent — fetch them together.
+  const [{ data: links }, { data: availableCredits }] = await Promise.all([
+    supabase
+      .from("vendor_payment_invoices")
+      .select(`
       vendor_payment_id,
       invoices (
         id, invoice_number, invoice_date, amount,
@@ -64,7 +76,16 @@ export default async function RemittancesPage({ params }: Props) {
         projects ( name, address )
       )
     `)
-    .in("vendor_payment_id", vpIds);
+      .in("vendor_payment_id", vpIds),
+    vendorIds.length
+      ? supabase
+          .from("vendor_credits")
+          .select("id, vendor_id, credit_date, credit_number, amount, applied_amount, reason")
+          .in("vendor_id", vendorIds)
+          .eq("status", "available")
+          .order("credit_date")
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
 
   // Group invoice links by vendor_payment_id
   const invoicesByVp = new Map<string, any[]>();
@@ -77,22 +98,6 @@ export default async function RemittancesPage({ params }: Props) {
     invoicesByVp.get(link.vendor_payment_id)!.push(inv);
   }
 
-  // Fetch available vendor credits — informational, applied at payment time
-  const vendorIds = Array.from(
-    new Set(
-      vendorPayments
-        .map((vp) => (vp as any).vendor_id as string | null)
-        .filter((v): v is string => !!v)
-    )
-  );
-  const { data: availableCredits } = vendorIds.length
-    ? await supabase
-        .from("vendor_credits")
-        .select("id, vendor_id, credit_date, credit_number, amount, applied_amount, reason")
-        .in("vendor_id", vendorIds)
-        .eq("status", "available")
-        .order("credit_date")
-    : { data: [] as any[] };
 
   type CreditRow = {
     id: string;

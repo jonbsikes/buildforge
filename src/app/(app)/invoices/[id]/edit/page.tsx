@@ -59,43 +59,45 @@ export default async function EditInvoicePage({ params }: Props) {
     redirect(`/invoices/${id}`);
   }
 
-  // Check if in funded draw — redirect if locked
-  const { data: drawLinks } = await supabase
-    .from("draw_invoices")
-    .select("draw_id")
-    .eq("invoice_id", id);
+  // The draw lock check, the file preview URL and the project's contracts
+  // are independent — run them together.
+  const [lockedInFundedDraw, signedFileUrl, contractsResult] = await Promise.all([
+    (async () => {
+      const { data: drawLinks } = await supabase
+        .from("draw_invoices")
+        .select("draw_id")
+        .eq("invoice_id", id);
+      const drawIds = (drawLinks ?? []).map((l) => l.draw_id);
+      if (drawIds.length === 0) return false;
+      const { data: funded } = await supabase
+        .from("loan_draws")
+        .select("id")
+        .in("id", drawIds)
+        .eq("status", "funded")
+        .limit(1);
+      return (funded?.length ?? 0) > 0;
+    })(),
+    (async () => {
+      if (!invoice.file_path) return null;
+      const { data: signed } = await supabase.storage
+        .from("invoices")
+        .createSignedUrl(invoice.file_path, 3600);
+      return signed?.signedUrl ?? null;
+    })(),
+    invoice.project_id
+      ? supabase
+          .from("contracts")
+          .select("id, amount, status, cost_codes ( code, name )")
+          .eq("project_id", invoice.project_id)
+          .in("status", ["draft", "active", "signed"])
+          .order("created_at")
+      : Promise.resolve({ data: [] }),
+  ]);
 
-  const drawIds = (drawLinks ?? []).map((l) => l.draw_id);
-  if (drawIds.length > 0) {
-    const { data: funded } = await supabase
-      .from("loan_draws")
-      .select("id")
-      .in("id", drawIds)
-      .eq("status", "funded")
-      .limit(1);
-    if (funded && funded.length > 0) redirect(`/invoices/${id}`);
-  }
+  // Locked in a funded draw — read-only
+  if (lockedInFundedDraw) redirect(`/invoices/${id}`);
 
   const project = invoice.projects as { id: string; name: string } | null;
-
-  // Generate signed URL for file preview
-  let signedFileUrl: string | null = null;
-  if (invoice.file_path) {
-    const { data: signed } = await supabase.storage
-      .from("invoices")
-      .createSignedUrl(invoice.file_path, 3600);
-    signedFileUrl = signed?.signedUrl ?? null;
-  }
-
-  // Fetch contracts for the invoice's project (if any)
-  const contractsResult = invoice.project_id
-    ? await supabase
-        .from("contracts")
-        .select("id, amount, status, cost_codes ( code, name )")
-        .eq("project_id", invoice.project_id)
-        .in("status", ["draft", "active", "signed"])
-        .order("created_at")
-    : { data: [] };
 
   // Sort cost codes numerically
   const costCodes = (costCodesResult.data ?? []).sort(
