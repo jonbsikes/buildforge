@@ -2,7 +2,7 @@
 
 import { useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { deleteVendorPaymentAdjustment } from "@/app/actions/draws";
+import { deleteVendorPaymentAdjustment } from "@/app/actions/vendor-payments";
 import { Trash2 } from "lucide-react";
 
 interface Props {

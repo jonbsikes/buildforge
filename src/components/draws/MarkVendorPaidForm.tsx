@@ -3,7 +3,7 @@
 import { useState, useTransition, useMemo, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { markVendorPaymentPaid } from "@/app/actions/draws";
+import { markVendorPaymentPaid } from "@/app/actions/vendor-payments";
 import { CheckCircle2, Coins, ChevronDown, ChevronUp, Plus } from "lucide-react";
 
 interface AvailableCredit {

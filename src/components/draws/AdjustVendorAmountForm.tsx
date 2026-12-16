@@ -2,7 +2,7 @@
 
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { adjustVendorPaymentAmount } from "@/app/actions/draws";
+import { adjustVendorPaymentAmount } from "@/app/actions/vendor-payments";
 import { SlidersHorizontal, X } from "lucide-react";
 
 interface Props {
