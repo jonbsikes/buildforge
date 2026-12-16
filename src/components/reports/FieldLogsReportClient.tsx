@@ -1,5 +1,6 @@
 "use client";
 
+import { fetchAll } from "@/lib/supabase/batch";
 import { useEffect, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { ChevronDown, ChevronRight, FileDown, Circle, CheckCircle2 } from "lucide-react";
@@ -50,8 +51,8 @@ export default function FieldLogsReportClient() {
     const supabase = createClient();
     Promise.all([
       supabase.from("projects").select("id, name").order("name"),
-      supabase.from("field_logs").select("id, log_date, notes, project_id").order("log_date", { ascending: false }),
-      supabase.from("field_todos").select("id, field_log_id, description, status, priority, due_date"),
+      fetchAll((from, to) => supabase.from("field_logs").select("id, log_date, notes, project_id").order("log_date", { ascending: false }).order("id").range(from, to)),
+      fetchAll((from, to) => supabase.from("field_todos").select("id, field_log_id, description, status, priority, due_date").order("id").range(from, to)),
     ]).then(([projRes, logsRes, todosRes]) => {
       setProjects(projRes.data ?? []);
       const projectNames: Record<string, string> = {};

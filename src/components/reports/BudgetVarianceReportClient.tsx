@@ -1,5 +1,6 @@
 "use client";
 
+import { fetchAll } from "@/lib/supabase/batch";
 import { useEffect, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { FileDown, AlertTriangle } from "lucide-react";
@@ -34,8 +35,8 @@ export default function BudgetVarianceReportClient() {
     const supabase = createClient();
     Promise.all([
       supabase.from("projects").select("id, name").order("name"),
-      supabase.from("project_cost_codes").select("id, budgeted_amount, project_id, cost_codes ( id, code, name )"),
-      supabase.from("invoice_line_items").select("cost_code, amount, project_id, invoices!inner ( status )").in("invoices.status", ["approved", "released", "cleared"]),
+      fetchAll((from, to) => supabase.from("project_cost_codes").select("id, budgeted_amount, project_id, cost_codes ( id, code, name )").order("id").range(from, to)),
+      fetchAll((from, to) => supabase.from("invoice_line_items").select("cost_code, amount, project_id, invoices!inner ( status )").in("invoices.status", ["approved", "released", "cleared"]).order("id").range(from, to)),
     ]).then(([projRes, pccRes, invRes]) => {
       setProjects(projRes.data ?? []);
 

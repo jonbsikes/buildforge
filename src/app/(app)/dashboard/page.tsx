@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import Header from "@/components/layout/Header";
 import ProjectCard from "@/components/dashboard/ProjectCard";
@@ -57,8 +58,8 @@ export default async function DashboardPage() {
     // item-level attention queue (Package 02).
     supabase.from("invoices").select("id, status, amount, total_amount, due_date, invoice_number, vendor, vendor_id, ai_confidence, manually_reviewed, created_at").in("status", ["pending_review", "approved", "released", "disputed"]).order("created_at", { ascending: false }).limit(2000),
     supabase.from("vendors").select("id, name, coi_expiry_date, license_expiry_date"),
-    supabase.from("field_todos").select("id, status, priority, description, project_id, due_date").neq("status", "done"),
-    supabase.from("build_stages").select("id, project_id, stage_name, stage_number, status, track, planned_start_date, planned_end_date, actual_start_date, actual_end_date").in("project_id", projectIds).order("stage_number", { ascending: true }),
+    fetchAll((from, to) => supabase.from("field_todos").select("id, status, priority, description, project_id, due_date").neq("status", "done").order("id").range(from, to)),
+    fetchAll((from, to) => supabase.from("build_stages").select("id, project_id, stage_name, stage_number, status, track, planned_start_date, planned_end_date, actual_start_date, actual_end_date").in("project_id", projectIds).order("stage_number", { ascending: true }).order("id").range(from, to)),
     supabase.from("loan_draws").select("id, status").in("status", ["draft", "submitted"]),
   ]);
 

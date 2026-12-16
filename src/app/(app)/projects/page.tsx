@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import Header from "@/components/layout/Header";
 import Link from "next/link";
@@ -42,15 +43,15 @@ export default async function ProjectsHubPage() {
     // rows grow forever and would silently cap at 1,000.
     supabase.rpc("get_project_budget_totals"),
     supabase.rpc("get_project_invoice_actuals"),
-    supabase
+    fetchAll((from, to) => supabase
       .from("field_todos")
       .select("id, status, priority, project_id, due_date")
-      .neq("status", "done"),
-    supabase
+      .neq("status", "done").order("id").range(from, to)),
+    fetchAll((from, to) => supabase
       .from("build_stages")
       .select("id, project_id, stage_name, status, planned_end_date, actual_start_date, actual_end_date, stage_number, projects!inner(status)")
       .in("projects.status", ["active", "pre_construction"])
-      .order("stage_number", { ascending: true }),
+      .order("stage_number", { ascending: true }).order("id").range(from, to)),
     supabase
       .from("field_logs")
       .select("id, log_date, notes, project_id")

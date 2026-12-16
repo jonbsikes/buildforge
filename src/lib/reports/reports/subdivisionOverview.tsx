@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import { View, Text } from "@react-pdf/renderer";
 import { createClient } from "@/lib/supabase/server";
 import { ReportDocument } from "../pdf/ReportDocument";
@@ -95,10 +96,10 @@ export async function getData(p: ReportParams): Promise<SubdivisionOverviewData>
   // Fetch stages to calculate % complete — only for this subdivision's homes
   // (the old all-rows query silently capped at PostgREST's 1,000-row limit)
   type StageRow = { project_id: string; status: string };
-  const { data: stagesData } = await supabase
+  const { data: stagesData } = await fetchAll((from, to) => supabase
     .from("build_stages")
     .select("project_id, status")
-    .in("project_id", subdivisionProjectIds);
+    .in("project_id", subdivisionProjectIds).order("id").range(from, to));
 
   const stagesByProject: Record<string, StageRow[]> = {};
   for (const s of (stagesData ?? []) as StageRow[]) {
@@ -113,11 +114,11 @@ export async function getData(p: ReportParams): Promise<SubdivisionOverviewData>
     project_id: string | null;
     invoice: { status: string } | null;
   };
-  const { data: invoiceLineData } = await supabase
+  const { data: invoiceLineData } = await fetchAll((from, to) => supabase
     .from("invoice_line_items")
     .select("amount, project_id, invoice:invoices!inner(status)")
     .in("project_id", subdivisionProjectIds)
-    .in("invoice.status", ["approved", "released", "cleared"]);
+    .in("invoice.status", ["approved", "released", "cleared"]).order("id").range(from, to));
 
   const spendByProject: Record<string, number> = {};
   for (const il of ((invoiceLineData ?? []) as unknown as InvoiceLineRow[])) {

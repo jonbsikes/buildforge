@@ -1,5 +1,6 @@
 "use server";
 
+import { fetchInChunks } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import { redirect } from "next/navigation";
 import { requireEditor } from "@/lib/auth";
@@ -443,18 +444,22 @@ export async function getInvoicesForCostCode(
     liAmountByInvoice[li.invoice_id] = (liAmountByInvoice[li.invoice_id] ?? 0) + (li.amount ?? 0);
   }
 
-  const { data, error } = await supabase
-    .from("invoices")
-    .select("id, invoice_number, vendor, invoice_date, due_date, amount, status, pending_draw")
-    .in("id", invoiceIds)
-    .not("status", "in", "(void,disputed)")
-    .order("invoice_date", { ascending: false });
+  const { data, error } = await fetchInChunks(invoiceIds, (ids) =>
+    supabase
+      .from("invoices")
+      .select("id, invoice_number, vendor, invoice_date, due_date, amount, status, pending_draw")
+      .in("id", ids)
+      .not("status", "in", "(void,disputed)")
+  );
 
-  // Replace invoice.amount with the line-item amount for this project+code
-  const adjusted = (data ?? []).map((inv) => ({
-    ...inv,
-    amount: liAmountByInvoice[inv.id] ?? inv.amount,
-  }));
+  // Newest first (chunked reads come back unordered). Replace invoice.amount
+  // with the line-item amount for this project+code.
+  const adjusted = data
+    .sort((a, b) => (b.invoice_date ?? "").localeCompare(a.invoice_date ?? ""))
+    .map((inv) => ({
+      ...inv,
+      amount: liAmountByInvoice[inv.id] ?? inv.amount,
+    }));
 
   if (error) return { error: error.message };
   return { invoices: adjusted as CostCodeInvoice[] };

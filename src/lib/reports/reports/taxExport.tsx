@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import { Text } from "@react-pdf/renderer";
 import { createClient } from "@/lib/supabase/server";
 import { ReportDocument } from "../pdf/ReportDocument";
@@ -441,13 +442,13 @@ export async function getData(p: ReportParams): Promise<TaxExportData> {
     project_id: string | null;
     invoice: { project_id: string | null } | null;
   };
-  const { data: intLinesData } = await supabase
+  const { data: intLinesData } = await fetchAll((from, to) => supabase
     .from("invoice_line_items")
     .select("amount, project_id, invoice:invoices!inner(project_id, status, invoice_date)")
     .in("cost_code", ["121", "122"])
     .in("invoice.status", ["approved", "released", "cleared"])
     .gte("invoice.invoice_date", startDate)
-    .lte("invoice.invoice_date", endDate);
+    .lte("invoice.invoice_date", endDate).order("id").range(from, to));
   const capByProject: Record<string, { invoiced: number; accrued: number }> = {};
   const capRow = (name: string) => {
     if (!capByProject[name]) capByProject[name] = { invoiced: 0, accrued: 0 };

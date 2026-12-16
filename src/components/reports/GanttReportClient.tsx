@@ -1,5 +1,6 @@
 "use client";
 
+import { fetchAll } from "@/lib/supabase/batch";
 import { useEffect, useState, useRef } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { FileDown } from "lucide-react";
@@ -180,9 +181,9 @@ export default function GanttReportClient() {
       const supabase = createClient();
       const [projectsRes, stagesRes] = await Promise.all([
         supabase.from("projects").select("id, name, project_type, start_date").order("name"),
-        supabase.from("build_stages")
+        fetchAll((from, to) => supabase.from("build_stages")
           .select("id, project_id, stage_number, stage_name, status, planned_start_date, planned_end_date, actual_start_date, actual_end_date")
-          .order("stage_number"),
+          .order("stage_number").order("id").range(from, to)),
       ]);
 
       const byProject: Record<string, Stage[]> = {};

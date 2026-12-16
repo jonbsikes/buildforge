@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/server";
+import { fetchAll } from "@/lib/supabase/batch";
 import type { StatusKind } from "@/components/ui/StatusBadge";
 
 export type WorstState = "ok" | "delayed" | "over-budget" | "complete";
@@ -76,17 +77,6 @@ interface PhaseRow {
   status: string;
   number_of_lots: number | null;
   lots_sold: number;
-}
-
-interface BudgetRow {
-  project_id: string;
-  budgeted_amount: number | null;
-}
-
-interface ActualRow {
-  project_id: string;
-  amount: number | null;
-  status: string | null;
 }
 
 interface ProjectHealth {
@@ -219,24 +209,29 @@ export async function getProjectsTree(): Promise<{
         "id, name, address, status, project_type, subdivision, block, lot, plan, home_size_sf, size_acres, number_of_lots, start_date",
       )
       .order("start_date", { ascending: true }),
-    supabase
-      .from("build_stages")
-      .select("project_id, stage_name, stage_number, status, planned_end_date, actual_end_date")
-      .order("stage_number", { ascending: true }),
+    // build_stages grows by ~54 rows per home — page through it so the tree
+    // never silently loses stages past the API's 1,000-row cap.
+    fetchAll((from, to) =>
+      supabase
+        .from("build_stages")
+        .select("project_id, stage_name, stage_number, status, planned_end_date, actual_end_date")
+        .order("stage_number", { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, to),
+    ),
     supabase
       .from("project_phases")
       .select("project_id, phase_number, name, status, number_of_lots, lots_sold")
       .order("phase_number", { ascending: true }),
-    supabase.from("project_cost_codes").select("project_id, budgeted_amount"),
-    supabase.from("invoices").select("project_id, amount, status"),
+    // Budget and invoice-actual totals are summed in SQL (same RPCs as the
+    // dashboard) instead of pulling every budget row and every invoice.
+    supabase.rpc("get_project_budget_totals"),
+    supabase.rpc("get_project_invoice_actuals"),
   ]);
 
   const projects = (projectsRes.data ?? []) as ProjectRow[];
   const stages = (stagesRes.data ?? []) as StageRow[];
   const phases = (phasesRes.data ?? []) as PhaseRow[];
-  const budgets = (budgetsRes.data ?? []) as BudgetRow[];
-  const actuals = (actualsRes.data ?? []) as ActualRow[];
-
   const stagesByProject = new Map<string, StageRow[]>();
   for (const s of stages) {
     const arr = stagesByProject.get(s.project_id) ?? [];
@@ -252,23 +247,14 @@ export async function getProjectsTree(): Promise<{
   }
 
   const budgetByProject = new Map<string, number>();
-  for (const b of budgets) {
-    if (!b.project_id) continue;
-    budgetByProject.set(
-      b.project_id,
-      (budgetByProject.get(b.project_id) ?? 0) + (b.budgeted_amount ?? 0),
-    );
+  for (const b of budgetsRes.data ?? []) {
+    if (b.project_id) budgetByProject.set(b.project_id, Number(b.total_budget));
   }
 
+  // Approved + released + cleared invoices, allocated by line item.
   const actualByProject = new Map<string, number>();
-  const APPROVED_STATUSES = new Set(["approved", "released", "cleared"]);
-  for (const a of actuals) {
-    if (!a.project_id) continue;
-    if (!a.status || !APPROVED_STATUSES.has(a.status)) continue;
-    actualByProject.set(
-      a.project_id,
-      (actualByProject.get(a.project_id) ?? 0) + (a.amount ?? 0),
-    );
+  for (const a of actualsRes.data ?? []) {
+    if (a.project_id) actualByProject.set(a.project_id, Number(a.actual_amount));
   }
 
   const healthByProject = new Map<string, ProjectHealth>();

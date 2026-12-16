@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/server";
+import { fetchAll, fetchInChunks } from "@/lib/supabase/batch";
 import Header from "@/components/layout/Header";
 import Link from "next/link";
 import { Plus, AlertTriangle, Receipt, ReceiptText } from "lucide-react";
@@ -17,9 +18,11 @@ export default async function InvoicesPage() {
   // independent — fetch them in parallel. The draw link rides along on the
   // main select instead of a second query with every invoice UUID in the URL.
   const [{ data: invoices }, { data: openCredits }] = await Promise.all([
-    supabase
-      .from("invoices")
-      .select(`
+    // Paged: a plain select (even with a larger .limit) stops at 1,000 rows.
+    fetchAll((from, to) =>
+      supabase
+        .from("invoices")
+        .select(`
         id, vendor, vendor_id, invoice_number, invoice_date, due_date,
         amount, status, ai_confidence, pending_draw, manually_reviewed,
         file_name, source, discount_taken, direct_cash_payment,
@@ -28,8 +31,10 @@ export default async function InvoicesPage() {
         vendors ( auto_draft ),
         draw_invoices ( loan_draws ( id, draw_number, draw_date, status ) )
       `)
-      .order("created_at", { ascending: false })
-      .limit(2000),
+        .order("created_at", { ascending: false })
+        .order("id")
+        .range(from, to)
+    ),
     supabase
       .from("vendor_credits")
       .select("vendor_id, amount, applied_amount")
@@ -100,10 +105,12 @@ export default async function InvoicesPage() {
   }
 
   if (pendingIds.length) {
-    const { data: lineRows } = await supabase
-      .from("invoice_line_items")
-      .select("invoice_id, cost_code")
-      .in("invoice_id", pendingIds);
+    const { data: lineRows } = await fetchInChunks(pendingIds, (ids) =>
+      supabase
+        .from("invoice_line_items")
+        .select("invoice_id, cost_code")
+        .in("invoice_id", ids)
+    );
     const missingCodeIds = new Set<string>();
     for (const li of lineRows ?? []) {
       const row = li as { invoice_id: string; cost_code: string | null };

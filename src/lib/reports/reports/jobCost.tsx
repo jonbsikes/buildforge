@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import { View, Text } from "@react-pdf/renderer";
 import { createClient } from "@/lib/supabase/server";
 import { ReportDocument } from "../pdf/ReportDocument";
@@ -83,10 +84,10 @@ export async function getData(p: ReportParams): Promise<JobCostData> {
       project_id: string | null;
       invoice: { status: string } | null;
     };
-    const { data: lineData } = await supabase
+    const { data: lineData } = await fetchAll((from, to) => supabase
       .from("invoice_line_items")
       .select("cost_code, amount, project_id, invoice:invoices!inner(status)")
-      .in("project_id", projectIds);
+      .in("project_id", projectIds).order("id").range(from, to));
 
     const allowedInvoiceStatuses = new Set(["approved", "released", "cleared"]);
     for (const row of ((lineData ?? []) as unknown as InvoiceLineRow[])) {
@@ -112,11 +113,11 @@ export async function getData(p: ReportParams): Promise<JobCostData> {
       credit: number | null;
       journal_entry: { status: string; source_type: string | null } | null;
     };
-    const { data: jeLineData } = await supabase
+    const { data: jeLineData } = await fetchAll((from, to) => supabase
       .from("journal_entry_lines")
       .select("cost_code_id, project_id, debit, credit, journal_entry:journal_entries!inner(status, source_type)")
       .in("project_id", projectIds)
-      .not("cost_code_id", "is", null);
+      .not("cost_code_id", "is", null).order("id").range(from, to));
 
     for (const row of ((jeLineData ?? []) as unknown as JeLineRow[])) {
       const je = row.journal_entry;

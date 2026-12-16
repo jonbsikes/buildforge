@@ -1,3 +1,4 @@
+import { fetchInChunks } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import Header from "@/components/layout/Header";
 import ReconciliationClient from "@/components/banking/ReconciliationClient";
@@ -50,10 +51,12 @@ export default async function ReconciliationPage() {
       .map((t: any) => t.matched_invoice_id);
 
     if (invoiceIds.length > 0) {
-      const { data: invoices } = await supabase
-        .from("invoices")
-        .select("id, vendor, invoice_number, amount, status")
-        .in("id", invoiceIds);
+      const { data: invoices } = await fetchInChunks(invoiceIds, (ids) =>
+        supabase
+          .from("invoices")
+          .select("id, vendor, invoice_number, amount, status")
+          .in("id", ids)
+      );
 
       if (invoices) {
         const invMap = new Map(invoices.map((i) => [i.id, i]));

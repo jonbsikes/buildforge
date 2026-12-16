@@ -1,5 +1,6 @@
 "use server";
 
+import { fetchAll, fetchInChunks } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import { requireAdmin } from "@/lib/auth";
 import { approveInvoice } from "./invoices";
@@ -926,48 +927,56 @@ export async function getPayments(filters?: {
   } = await supabase.auth.getUser();
   if (!user) return { error: "Not authenticated" };
 
-  let query = supabase
-    .from("payments")
-    .select("*")
-    .order("payment_date", { ascending: false });
+  // Page through the register so it never silently drops payments past the
+  // API's 1,000-row cap.
+  const { data: payments, error } = await fetchAll((from, to) => {
+    let query = supabase.from("payments").select("*");
 
-  if (filters?.status && filters.status !== "all") {
-    query = query.eq("status", filters.status);
-  }
-  if (filters?.method && filters.method !== "all") {
-    query = query.eq("payment_method", filters.method);
-  }
-  if (filters?.dateFrom) {
-    query = query.gte("payment_date", filters.dateFrom);
-  }
-  if (filters?.dateTo) {
-    query = query.lte("payment_date", filters.dateTo);
-  }
-  if (filters?.vendor) {
-    query = query.ilike("payee", `%${filters.vendor}%`);
-  }
+    if (filters?.status && filters.status !== "all") {
+      query = query.eq("status", filters.status);
+    }
+    if (filters?.method && filters.method !== "all") {
+      query = query.eq("payment_method", filters.method);
+    }
+    if (filters?.dateFrom) {
+      query = query.gte("payment_date", filters.dateFrom);
+    }
+    if (filters?.dateTo) {
+      query = query.lte("payment_date", filters.dateTo);
+    }
+    if (filters?.vendor) {
+      query = query.ilike("payee", `%${filters.vendor}%`);
+    }
 
-  const { data: payments, error } = await query;
+    return query
+      .order("payment_date", { ascending: false })
+      .order("id")
+      .range(from, to);
+  });
   if (error) return { error: error.message };
 
   if (!payments || payments.length === 0) return { payments: [] };
 
   // Fetch linked invoices for all payments
   const paymentIds = payments.map((p) => p.id);
-  const { data: allLinks } = await supabase
-    .from("payment_invoices")
-    .select("id, payment_id, invoice_id, amount")
-    .in("payment_id", paymentIds);
+  const { data: allLinks } = await fetchInChunks(paymentIds, (ids) =>
+    supabase
+      .from("payment_invoices")
+      .select("id, payment_id, invoice_id, amount")
+      .in("payment_id", ids)
+  );
 
   // Fetch invoice details
   const invoiceIds = [...new Set((allLinks ?? []).map((l) => l.invoice_id))];
   let invoiceMap: Record<string, { invoice_number: string | null; project_name: string | null; cost_code: string | null }> = {};
 
   if (invoiceIds.length > 0) {
-    const { data: invoices } = await supabase
-      .from("invoices")
-      .select("id, invoice_number, projects ( name ), cost_codes ( code )")
-      .in("id", invoiceIds);
+    const { data: invoices } = await fetchInChunks(invoiceIds, (ids) =>
+      supabase
+        .from("invoices")
+        .select("id, invoice_number, projects ( name ), cost_codes ( code )")
+        .in("id", ids)
+    );
 
     for (const inv of invoices ?? []) {
       invoiceMap[inv.id] = {
@@ -1004,12 +1013,14 @@ export async function getPayments(filters?: {
     }[]
   >();
   if (invoiceIds.length > 0) {
-    const { data: creditApps } = await supabase
-      .from("credit_applications")
-      .select(
-        "id, credit_id, invoice_id, amount_applied, vendor_credits ( id, credit_number, credit_date, reason )"
-      )
-      .in("invoice_id", invoiceIds);
+    const { data: creditApps } = await fetchInChunks(invoiceIds, (ids) =>
+      supabase
+        .from("credit_applications")
+        .select(
+          "id, credit_id, invoice_id, amount_applied, vendor_credits ( id, credit_number, credit_date, reason )"
+        )
+        .in("invoice_id", ids)
+    );
 
     // Build invoice_id → [payment_id] index from allLinks (one invoice can
     // only be on one non-void payment, but be defensive about the data shape).

@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import Header from "@/components/layout/Header";
 import FieldLogsClient from "./FieldLogsClient";
@@ -23,11 +24,13 @@ export default async function FieldLogsPage({
   if (project) logsQuery = logsQuery.eq("project_id", project);
   if (before) logsQuery = logsQuery.lt("log_date", before);
 
-  let todosQuery = supabase
-    .from("field_todos")
-    .select("id, project_id, field_log_id, description, status, priority, due_date, resolved_date, created_by, created_at")
-    .order("created_at", { ascending: false });
-  if (project) todosQuery = todosQuery.eq("project_id", project);
+  const todosQuery = fetchAll((from, to) => {
+    let q = supabase
+      .from("field_todos")
+      .select("id, project_id, field_log_id, description, status, priority, due_date, resolved_date, created_by, created_at");
+    if (project) q = q.eq("project_id", project);
+    return q.order("created_at", { ascending: false }).order("id").range(from, to);
+  });
 
   const [{ data: logs }, { data: projects }, { data: todos }] = await Promise.all([
     logsQuery,

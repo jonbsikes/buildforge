@@ -1,5 +1,6 @@
 "use server";
 
+import { fetchInChunks } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import { requireAdmin } from "@/lib/auth";
 import crypto from "crypto";
@@ -276,10 +277,12 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
     const checkNums = checkTxns.map((t) => t.check_ref!);
 
     // Look in vendor_payments for check numbers
-    const { data: vpMatches } = await supabase
-      .from("vendor_payments")
-      .select("id, check_number, amount, vendor_payment_invoices(invoice_id)")
-      .in("check_number", checkNums);
+    const { data: vpMatches } = await fetchInChunks(checkNums, (nums) =>
+      supabase
+        .from("vendor_payments")
+        .select("id, check_number, amount, vendor_payment_invoices(invoice_id)")
+        .in("check_number", nums)
+    );
 
     if (vpMatches) {
       for (const txn of checkTxns) {
@@ -311,11 +314,13 @@ async function autoMatchTransactions(bankAccountId: string): Promise<{ matched: 
 
     if (stillUnmatched.length > 0) {
       const stillCheckNums = stillUnmatched.map((t) => t.check_ref!);
-      const { data: invoiceMatches } = await supabase
-        .from("invoices")
-        .select("id, check_number, amount, total_amount, status")
-        .in("check_number", stillCheckNums)
-        .in("status", ["released", "cleared"]);
+      const { data: invoiceMatches } = await fetchInChunks(stillCheckNums, (nums) =>
+        supabase
+          .from("invoices")
+          .select("id, check_number, amount, total_amount, status")
+          .in("check_number", nums)
+          .in("status", ["released", "cleared"])
+      );
 
       if (invoiceMatches) {
         for (const txn of stillUnmatched) {
@@ -512,10 +517,12 @@ export async function getBankTransactions(
 
   let invoiceMap = new Map<string, { id: string; vendor: string | null; invoice_number: string | null; amount: number; status: string }>();
   if (invoiceIds.length > 0) {
-    const { data: invoices } = await supabase
-      .from("invoices")
-      .select("id, vendor, invoice_number, amount, status")
-      .in("id", invoiceIds);
+    const { data: invoices } = await fetchInChunks(invoiceIds, (ids) =>
+      supabase
+        .from("invoices")
+        .select("id, vendor, invoice_number, amount, status")
+        .in("id", ids)
+    );
 
     if (invoices) {
       for (const inv of invoices) {

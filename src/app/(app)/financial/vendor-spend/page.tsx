@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import Header from "@/components/layout/Header";
 import VendorSpendClient, { type VendorSpendRow } from "@/components/financial/VendorSpendClient";
 import { createClient } from "@/lib/supabase/server";
@@ -7,11 +8,11 @@ import { createClient } from "@/lib/supabase/server";
 export default async function VendorSpendPage() {
   const supabase = await createClient();
 
-  const { data: invoiceRows } = await supabase
+  const { data: invoiceRows } = await fetchAll((from, to) => supabase
     .from("invoices")
     .select("vendor, project_id, cost_code_id, amount, total_amount, invoice_date, status, projects(name), cost_codes(code, name)")
     .in("status", ["approved", "released", "cleared"])
-    .order("vendor");
+    .order("vendor").order("id").range(from, to));
 
   const invoices: VendorSpendRow[] = (invoiceRows ?? []).map((inv) => {
     const project = inv.projects as { name: string } | null;

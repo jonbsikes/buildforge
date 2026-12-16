@@ -1,5 +1,6 @@
 "use client";
 
+import { fetchAll } from "@/lib/supabase/batch";
 import { useState, useTransition } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { createTodo, completeTodo, reopenTodo, deleteTodo, updateTodo } from "@/app/actions/todos";
@@ -58,8 +59,15 @@ export default function TodosClient({
 
   function refreshTodos() {
     const supabase = createClient();
-    supabase.from("field_todos").select("id, description, priority, due_date, status, project_id, resolved_date, created_at").order("created_at", { ascending: false }).then(({ data }) => {
-      setTodos(data ?? []);
+    fetchAll((from, to) =>
+      supabase
+        .from("field_todos")
+        .select("id, description, priority, due_date, status, project_id, resolved_date, created_at")
+        .order("created_at", { ascending: false })
+        .order("id")
+        .range(from, to)
+    ).then(({ data }) => {
+      setTodos(data);
     });
   }
 

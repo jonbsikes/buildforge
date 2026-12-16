@@ -1,5 +1,6 @@
 "use client";
 
+import { fetchAll } from "@/lib/supabase/batch";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
@@ -41,9 +42,9 @@ export default function StageProgressReportClient() {
     const supabase = createClient();
     Promise.all([
       supabase.from("projects").select("id, name, status, project_type, start_date").order("name"),
-      supabase.from("build_stages")
+      fetchAll((from, to) => supabase.from("build_stages")
         .select("project_id, stage_number, stage_name, status, planned_start_date, planned_end_date, actual_start_date")
-        .order("stage_number"),
+        .order("stage_number").order("id").range(from, to)),
     ]).then(([projRes, stageRes]) => {
       const stagesByProject: Record<string, Stage[]> = {};
       for (const s of stageRes.data ?? []) {

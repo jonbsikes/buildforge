@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import { View, Text } from "@react-pdf/renderer";
 import { createClient } from "@/lib/supabase/server";
 import { ReportDocument } from "../pdf/ReportDocument";
@@ -77,10 +78,10 @@ export async function getData(p: ReportParams): Promise<APAgingData> {
   //   released       → DR AP / CR 2050 posted (moved out of AP) ← memo section
   // Vendor credits post DR AP at entry, so available credits reduce net AP.
   const [{ data: invoices }, { data: openCredits }] = await Promise.all([
-    supabase
+    fetchAll((from, to) => supabase
       .from("invoices")
       .select("vendor, invoice_number, invoice_date, due_date, amount, status, project_id, projects(name)")
-      .in("status", ["pending_review", "approved", "released"]),
+      .in("status", ["pending_review", "approved", "released"]).order("id").range(from, to)),
     supabase
       .from("vendor_credits")
       .select("amount, applied_amount")

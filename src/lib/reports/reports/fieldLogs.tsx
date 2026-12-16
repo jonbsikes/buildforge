@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import { View, Text } from "@react-pdf/renderer";
 import { createClient } from "@/lib/supabase/server";
 import { ReportDocument } from "../pdf/ReportDocument";
@@ -47,20 +48,20 @@ export async function getData(p: ReportParams): Promise<FieldLogsData> {
     notes: string;
     project: { id: string; name: string } | null;
   };
-  let logsQuery = supabase
-    .from("field_logs")
-    .select(
-      `id, log_date, notes,
+  // Filter by project server-side and page through the result so the row
+  // cap never drops in-range logs.
+  const { data: logsData } = await fetchAll((from, to) => {
+    let q = supabase
+      .from("field_logs")
+      .select(
+        `id, log_date, notes,
        project:projects(id, name)`
-    )
-    .gte("log_date", start)
-    .lte("log_date", end)
-    .order("log_date", { ascending: false });
-  // Filter by project server-side so the row cap never drops in-range logs
-  if (p.projectId) {
-    logsQuery = logsQuery.eq("project_id", p.projectId);
-  }
-  const { data: logsData } = await logsQuery;
+      )
+      .gte("log_date", start)
+      .lte("log_date", end);
+    if (p.projectId) q = q.eq("project_id", p.projectId);
+    return q.order("log_date", { ascending: false }).order("id").range(from, to);
+  });
 
   const filteredLogs = (logsData ?? []) as unknown as FieldLogRow[];
 

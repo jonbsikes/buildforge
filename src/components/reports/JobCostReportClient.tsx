@@ -1,5 +1,6 @@
 "use client";
 
+import { fetchAll } from "@/lib/supabase/batch";
 import { useEffect, useState, useMemo } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { FileDown } from "lucide-react";
@@ -142,17 +143,17 @@ export default function JobCostReportClient() {
 
     Promise.all([
       // Invoice line items
-      supabase
+      fetchAll((from, to) => supabase
         .from("invoice_line_items")
         .select("cost_code, amount, project_id, invoice:invoices!inner(status)")
         .in("project_id", projectIds)
-        .in("invoice.status", ["approved", "released", "cleared"]),
+        .in("invoice.status", ["approved", "released", "cleared"]).order("id").range(from, to)),
       // Journal entry lines (manual JEs, lot costs, etc.)
-      supabase
+      fetchAll((from, to) => supabase
         .from("journal_entry_lines")
         .select("cost_code_id, project_id, debit, credit, journal_entry:journal_entries!inner(status, source_type)")
         .in("project_id", projectIds)
-        .not("cost_code_id", "is", null),
+        .not("cost_code_id", "is", null).order("id").range(from, to)),
     ]).then(([invRes, jeRes]) => {
       const map: ActualsMap = {};
 

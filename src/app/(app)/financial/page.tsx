@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import Header from "@/components/layout/Header";
 import Link from "next/link";
@@ -34,10 +35,10 @@ export default async function FinancialHubPage() {
     { data: loans },
     { data: draws },
   ] = await Promise.all([
-    supabase
+    fetchAll((from, to) => supabase
       .from("invoices")
       .select("id, status, amount, total_amount, due_date, vendor, invoice_number, created_at")
-      .order("created_at", { ascending: false }),
+      .order("created_at", { ascending: false }).order("id").range(from, to)),
     supabase
       .from("journal_entries")
       .select("id, entry_date, reference, description, status")

@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import ReportSwitcher from "@/components/reports/ReportSwitcher";
 import { createClient } from "@/lib/supabase/server";
 import Header from "@/components/layout/Header";
@@ -13,13 +14,13 @@ export default async function ReportsPage() {
     { data: lineItems },
   ] = await Promise.all([
     supabase.from("projects").select("id, name, status").order("name"),
-    supabase
+    fetchAll((from, to) => supabase
       .from("project_cost_codes")
-      .select("id, project_id, budgeted_amount, cost_codes ( id, code, name, category )"),
-    supabase
+      .select("id, project_id, budgeted_amount, cost_codes ( id, code, name, category )").order("id").range(from, to)),
+    fetchAll((from, to) => supabase
       .from("invoice_line_items")
       .select("project_id, cost_code, amount, invoices!inner ( status )")
-      .in("invoices.status", ["approved", "released", "cleared"]),
+      .in("invoices.status", ["approved", "released", "cleared"]).order("id").range(from, to)),
   ]);
 
   return (

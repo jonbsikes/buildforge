@@ -1,5 +1,6 @@
 "use client";
 
+import { fetchAll } from "@/lib/supabase/batch";
 import { useEffect, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import Link from "next/link";
@@ -56,10 +57,10 @@ export default function SubdivisionOverviewClient() {
           .not("subdivision", "is", null)
           .order("subdivision")
           .order("name"),
-        supabase.from("project_cost_codes").select("project_id, budgeted_amount"),
-        supabase.from("invoice_line_items").select("project_id, amount, invoices!inner ( status )").in("invoices.status", ["approved", "released", "cleared"]),
-        supabase.from("build_stages").select("project_id, status, stage_name").order("stage_number"),
-        supabase.from("field_logs").select("project_id, log_date, notes").order("log_date", { ascending: false }),
+        fetchAll((from, to) => supabase.from("project_cost_codes").select("project_id, budgeted_amount").order("id").range(from, to)),
+        fetchAll((from, to) => supabase.from("invoice_line_items").select("project_id, amount, invoices!inner ( status )").in("invoices.status", ["approved", "released", "cleared"]).order("id").range(from, to)),
+        fetchAll((from, to) => supabase.from("build_stages").select("project_id, status, stage_name").order("stage_number").order("id").range(from, to)),
+        fetchAll((from, to) => supabase.from("field_logs").select("project_id, log_date, notes").order("log_date", { ascending: false }).order("id").range(from, to)),
         supabase.from("field_todos").select("project_id, status").eq("status", "open"),
       ]);
 

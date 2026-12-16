@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import Header from "@/components/layout/Header";
 import APAgingClient, { type APAgingInitialData } from "@/components/financial/APAgingClient";
 import { createClient } from "@/lib/supabase/server";
@@ -16,11 +17,11 @@ export default async function APAgingPage() {
     // AP aging = APPROVED invoices only — those are the ones sitting in
     // GL account 2000. pending_review has no JE yet (shown separately);
     // released has already moved to 2050 (outstanding checks card).
-    supabase
+    fetchAll((from, to) => supabase
       .from("invoices")
       .select("id, vendor, invoice_number, invoice_date, due_date, amount, status, project_id, projects(id, name)")
       .in("status", ["pending_review", "approved"])
-      .order("due_date"),
+      .order("due_date").order("id").range(from, to)),
     // Outstanding (written but not cashed) checks from the Payment Register —
     // matches the 2050 (Checks Issued - Outstanding) GL balance. Net amount
     // in 2050 is amount − discount_amount − credits_applied.

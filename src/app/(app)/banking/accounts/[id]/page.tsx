@@ -1,3 +1,4 @@
+import { fetchInChunks } from "@/lib/supabase/batch";
 import { createClient } from "@/lib/supabase/server";
 import { notFound } from "next/navigation";
 import Header from "@/components/layout/Header";
@@ -49,10 +50,12 @@ export default async function BankAccountDetailPage({ params }: Props) {
 
   let invoiceMap = new Map<string, { id: string; vendor: string | null; invoice_number: string | null; amount: number; status: string }>();
   if (invoiceIds.length > 0) {
-    const { data: invoices } = await supabase
-      .from("invoices")
-      .select("id, vendor, invoice_number, amount, status")
-      .in("id", invoiceIds);
+    const { data: invoices } = await fetchInChunks(invoiceIds, (ids) =>
+      supabase
+        .from("invoices")
+        .select("id, vendor, invoice_number, amount, status")
+        .in("id", ids)
+    );
 
     if (invoices) {
       for (const inv of invoices) {

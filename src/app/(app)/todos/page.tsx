@@ -1,3 +1,4 @@
+import { fetchAll } from "@/lib/supabase/batch";
 import Header from "@/components/layout/Header";
 import TodosClient from "@/components/todos/TodosClient";
 import { createClient } from "@/lib/supabase/server";
@@ -10,10 +11,10 @@ export default async function TodosPage() {
 
   const [{ data: projects }, { data: todos }] = await Promise.all([
     supabase.from("projects").select("id, name").order("name"),
-    supabase
+    fetchAll((from, to) => supabase
       .from("field_todos")
       .select("id, description, priority, due_date, status, project_id, resolved_date, created_at")
-      .order("created_at", { ascending: false }),
+      .order("created_at", { ascending: false }).order("id").range(from, to)),
   ]);
 
   return (
