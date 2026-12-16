@@ -46,29 +46,63 @@ export interface DrawableInvoice {
 // Helpers
 // ---------------------------------------------------------------------------
 
+const LOCKING_DRAW_STATUSES = ["draft", "submitted", "funding", "funded", "paid"];
+
+// PostgREST filters travel in the request URL. Keep every `.in()` list small
+// so the URL can never outgrow the gateway limit (which surfaces as a bare
+// "Bad Request") no matter how much invoice/draw history accumulates.
+const ID_CHUNK = 100;
+
+function chunkIds(ids: string[]): string[][] {
+  const out: string[][] = [];
+  for (let i = 0; i < ids.length; i += ID_CHUNK) out.push(ids.slice(i, i + ID_CHUNK));
+  return out;
+}
+
 /**
- * Returns IDs of invoices already linked to any draw — draft, submitted,
- * funding, funded, or paid. An invoice can only ride one draw at a time:
- * including draft/submitted prevents the same invoice from joining two open
- * draws and double-posting DR 1120 / CR 2060 when both are submitted.
+ * Of the given candidate invoices, returns the ones already linked to any
+ * draw — draft, submitted, funding, funded, or paid. An invoice can only ride
+ * one draw at a time: including draft/submitted prevents the same invoice from
+ * joining two open draws and double-posting DR 1120 / CR 2060 when both are
+ * submitted.
+ *
+ * Scoped to the candidates (the handful of invoices currently flagged
+ * pending_draw) rather than loading every invoice ever drawn, so the lookup
+ * stays small as history grows.
  */
 async function getLockedInvoiceIds(
-  supabase: Awaited<ReturnType<typeof createClient>>
-): Promise<string[]> {
-  const { data: lockingDraws } = await supabase
-    .from("loan_draws")
-    .select("id")
-    .in("status", ["draft", "submitted", "funding", "funded", "paid"]);
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  candidateIds: string[]
+): Promise<{ error?: string; locked: Set<string> }> {
+  const locked = new Set<string>();
+  if (candidateIds.length === 0) return { locked };
 
-  const lockingIds = (lockingDraws ?? []).map((d) => d.id);
-  if (lockingIds.length === 0) return [];
+  const links: { draw_id: string; invoice_id: string }[] = [];
+  for (const ids of chunkIds(candidateIds)) {
+    const { data, error } = await supabase
+      .from("draw_invoices")
+      .select("draw_id, invoice_id")
+      .in("invoice_id", ids);
+    if (error) return { error: error.message, locked };
+    links.push(...(data ?? []));
+  }
+  if (links.length === 0) return { locked };
 
-  const { data: linked } = await supabase
-    .from("draw_invoices")
-    .select("invoice_id")
-    .in("draw_id", lockingIds);
+  const lockingDrawIds = new Set<string>();
+  for (const ids of chunkIds([...new Set(links.map((l) => l.draw_id))])) {
+    const { data, error } = await supabase
+      .from("loan_draws")
+      .select("id")
+      .in("id", ids)
+      .in("status", LOCKING_DRAW_STATUSES);
+    if (error) return { error: error.message, locked };
+    for (const d of data ?? []) lockingDrawIds.add(d.id);
+  }
 
-  return (linked ?? []).map((r) => r.invoice_id);
+  for (const l of links) {
+    if (lockingDrawIds.has(l.draw_id)) locked.add(l.invoice_id);
+  }
+  return { locked };
 }
 
 // ---------------------------------------------------------------------------
@@ -85,9 +119,7 @@ export async function getDrawableInvoices(): Promise<{
   } = await supabase.auth.getUser();
   if (!user) return { error: "Not authenticated" };
 
-  const lockedIds = await getLockedInvoiceIds(supabase);
-
-  let query = supabase
+  const { data, error } = await supabase
     .from("invoices")
     .select(`
       id, vendor, invoice_number, invoice_date, due_date, amount, file_name, status,
@@ -97,15 +129,12 @@ export async function getDrawableInvoices(): Promise<{
     .in("status", ["approved", "cleared"])
     .eq("pending_draw", true)
     .order("due_date", { ascending: true, nullsFirst: false });
-
-  if (lockedIds.length > 0) {
-    query = query.not("id", "in", `(${lockedIds.join(",")})`);
-  }
-
-  const { data, error } = await query;
   if (error) return { error: error.message };
 
-  const rows = data ?? [];
+  const lockCheck = await getLockedInvoiceIds(supabase, (data ?? []).map((r) => r.id));
+  if (lockCheck.error) return { error: lockCheck.error };
+
+  const rows = (data ?? []).filter((r) => !lockCheck.locked.has(r.id));
   const projectIds = [
     ...new Set(
       rows
@@ -118,16 +147,19 @@ export async function getDrawableInvoices(): Promise<{
   const invoiceIds = rows.map((r) => r.id);
   const lineItemsByInvoice = new Map<string, { project_id: string | null; amount: number | null }[]>();
   if (invoiceIds.length > 0) {
-    const { data: liRows } = await supabase
-      .from("invoice_line_items")
-      .select("invoice_id, project_id, amount")
-      .in("invoice_id", invoiceIds);
-    for (const li of liRows ?? []) {
-      if (!lineItemsByInvoice.has(li.invoice_id)) lineItemsByInvoice.set(li.invoice_id, []);
-      lineItemsByInvoice.get(li.invoice_id)!.push({
-        project_id: li.project_id ?? null,
-        amount: li.amount ?? null,
-      });
+    for (const ids of chunkIds(invoiceIds)) {
+      const { data: liRows, error: liErr } = await supabase
+        .from("invoice_line_items")
+        .select("invoice_id, project_id, amount")
+        .in("invoice_id", ids);
+      if (liErr) return { error: liErr.message };
+      for (const li of liRows ?? []) {
+        if (!lineItemsByInvoice.has(li.invoice_id)) lineItemsByInvoice.set(li.invoice_id, []);
+        lineItemsByInvoice.get(li.invoice_id)!.push({
+          project_id: li.project_id ?? null,
+          amount: li.amount ?? null,
+        });
+      }
     }
   }
 
@@ -246,37 +278,46 @@ export async function createDraw(
   const projectIds = (lenderLoans ?? []).map((l) => l.project_id);
   if (projectIds.length === 0) return { error: "No active loans found for this lender" };
 
-  // Exclude invoices already in funded/paid draws
-  const lockedIds = await getLockedInvoiceIds(supabase);
+  const lenderProjectIds = new Set(projectIds);
 
-  // Find invoices that have ANY line item attributed to one of this lender's projects
-  // This handles multi-project invoices where the dominant project may differ
-  const { data: liRows } = await supabase
-    .from("invoice_line_items")
-    .select("invoice_id")
-    .in("project_id", projectIds);
-  const lineItemInvoiceIds = [...new Set((liRows ?? []).map((r) => r.invoice_id))];
-
-  // Also include invoices matched by header project_id (for invoices without line items)
-  let invQuery = supabase
+  // Start from the invoices currently flagged for a draw (a small set), then
+  // narrow in code. Filtering the other way round — sending every historical
+  // line-item invoice ID and every already-drawn invoice ID as URL filters —
+  // grows with history until the request is rejected as "Bad Request".
+  const { data: candidates, error: invErr } = await supabase
     .from("invoices")
-    .select("id, amount")
+    .select("id, amount, project_id")
     .in("status", ["approved", "cleared"])
     .eq("pending_draw", true);
-
-  if (lineItemInvoiceIds.length > 0) {
-    invQuery = invQuery.or(`project_id.in.(${projectIds.join(",")}),id.in.(${lineItemInvoiceIds.join(",")})`);
-  } else {
-    invQuery = invQuery.in("project_id", projectIds);
-  }
-
-  if (lockedIds.length > 0) {
-    invQuery = invQuery.not("id", "in", `(${lockedIds.join(",")})`);
-  }
-
-  const { data: invRows, error: invErr } = await invQuery;
   if (invErr) return { error: invErr.message };
-  if (!invRows || invRows.length === 0) {
+
+  const candidateIds = (candidates ?? []).map((r) => r.id);
+
+  // Exclude invoices already riding another draw
+  const lockCheck = await getLockedInvoiceIds(supabase, candidateIds);
+  if (lockCheck.error) return { error: lockCheck.error };
+
+  // An invoice qualifies if its header project OR any line item belongs to one
+  // of this lender's projects (multi-project invoices may have a different
+  // dominant project)
+  const lineItemMatch = new Set<string>();
+  for (const ids of chunkIds(candidateIds)) {
+    const { data: liRows, error: liErr } = await supabase
+      .from("invoice_line_items")
+      .select("invoice_id, project_id")
+      .in("invoice_id", ids);
+    if (liErr) return { error: liErr.message };
+    for (const li of liRows ?? []) {
+      if (li.project_id && lenderProjectIds.has(li.project_id)) lineItemMatch.add(li.invoice_id);
+    }
+  }
+
+  const invRows = (candidates ?? []).filter(
+    (r) =>
+      !lockCheck.locked.has(r.id) &&
+      ((r.project_id != null && lenderProjectIds.has(r.project_id)) || lineItemMatch.has(r.id))
+  );
+  if (invRows.length === 0) {
     return { error: "No qualifying invoices found for this lender" };
   }
 
