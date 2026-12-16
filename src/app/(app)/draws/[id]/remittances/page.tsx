@@ -55,6 +55,24 @@ export default async function RemittancesPage({ params }: Props) {
 
   const vpIds = vendorPayments.map((vp) => vp.id);
 
+  type VendorCreditRow = {
+    id: string;
+    vendor_id: string;
+    credit_date: string;
+    credit_number: string | null;
+    amount: number | string;
+    applied_amount: number | string | null;
+    reason: string | null;
+  };
+  type RemittanceInvoice = {
+    id: string;
+    invoice_number: string | null;
+    invoice_date: string | null;
+    amount: number | null;
+    cost_codes: { description: string } | null;
+    projects: { name: string; address: string | null } | null;
+  };
+
   // Fetch available vendor credits — informational, applied at payment time
   const vendorIds = Array.from(
     new Set(
@@ -84,13 +102,13 @@ export default async function RemittancesPage({ params }: Props) {
           .in("vendor_id", vendorIds)
           .eq("status", "available")
           .order("credit_date")
-      : Promise.resolve({ data: [] as any[] }),
+      : Promise.resolve({ data: [] as VendorCreditRow[] }),
   ]);
 
   // Group invoice links by vendor_payment_id
-  const invoicesByVp = new Map<string, any[]>();
+  const invoicesByVp = new Map<string, RemittanceInvoice[]>();
   for (const link of links ?? []) {
-    const inv = link.invoices;
+    const inv = link.invoices as RemittanceInvoice | null;
     if (!inv) continue;
     if (!invoicesByVp.has(link.vendor_payment_id)) {
       invoicesByVp.set(link.vendor_payment_id, []);
@@ -107,7 +125,7 @@ export default async function RemittancesPage({ params }: Props) {
     reason: string | null;
   };
   const creditsByVendor = new Map<string, CreditRow[]>();
-  for (const c of (availableCredits ?? []) as any[]) {
+  for (const c of (availableCredits ?? []) as VendorCreditRow[]) {
     const remaining = Number(c.amount ?? 0) - Number(c.applied_amount ?? 0);
     if (remaining <= 0.005) continue;
     if (!creditsByVendor.has(c.vendor_id)) creditsByVendor.set(c.vendor_id, []);
@@ -219,8 +237,8 @@ export default async function RemittancesPage({ params }: Props) {
 
         {vendorPayments.map((vp, idx) => {
           const invoices = invoicesByVp.get(vp.id) ?? [];
-          const invoiceTotal = invoices.reduce((s: number, inv: any) => s + (inv.amount ?? 0), 0);
-          const vpVendorId = (vp as any).vendor_id as string | null;
+          const invoiceTotal = invoices.reduce((s, inv) => s + (inv.amount ?? 0), 0);
+          const vpVendorId = vp.vendor_id;
           const credits = vpVendorId ? creditsByVendor.get(vpVendorId) ?? [] : [];
           const creditsTotal = credits.reduce((s, c) => s + c.remaining, 0);
           const netAfterCredits = Math.max(0, vp.amount - creditsTotal);
@@ -275,7 +293,7 @@ export default async function RemittancesPage({ params }: Props) {
                       </tr>
                     </thead>
                     <tbody>
-                      {invoices.map((inv: any) => (
+                      {invoices.map((inv) => (
                         <tr key={inv.id}>
                           <td>{inv.projects?.address ?? inv.projects?.name ?? "—"}</td>
                           <td>{inv.invoice_number ?? "—"}</td>

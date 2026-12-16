@@ -772,7 +772,9 @@ All journal entries are posted automatically by server actions. **Never manually
 
 ### Source files
 - `src/app/actions/invoices.ts` — `approveInvoice`, `advanceInvoiceStatus`, `payInvoiceAutoDraft`
-- `src/app/actions/draws.ts` — `submitDraw`, `fundDraw`, `markVendorPaymentPaid`
+- `src/app/actions/draws.ts` — `submitDraw`, `fundDraw`
+- `src/app/actions/vendor-payments.ts` — `markVendorPaymentPaid`
+- `src/lib/draw-funding.ts` — `buildFundingPlan` (pure): every JE and side effect of funding a draw, computed up front. `fundDraw` passes the plan to the `fund_draw_apply` Postgres function (migration 048), which applies it in ONE transaction and locks the draw row. Change funding behaviour in `buildFundingPlan` (and its tests), never by adding separate writes to `fundDraw`
 
 ### Lot transfer JEs
 
@@ -838,7 +840,7 @@ All journal entries are posted automatically by server actions. **Never manually
 - File uploads: `documents` bucket for docs; `invoices` bucket for invoice attachments
 - Keep storage lean — no auto-upload of images unless user explicitly attaches them
 - **Supabase type fix:** `@supabase/ssr` passes Schema as 3rd generic but `supabase-js 2.101+` expects SchemaName (string). In `server.ts` and `client.ts`, cast the client: `return client as unknown as SupabaseClient<Database>;`
-- **Action file architecture:** All server actions live in `src/app/actions/`. There are no route-level `actions.ts` files under `src/app/(app)/**`. Current files: `banking.ts`, `bank-transactions.ts`, `contacts.ts`, `contracts.ts`, `cost-codes.ts`, `create-project.ts`, `documents.ts`, `draws.ts`, `field-logs.ts`, `invoice-batch.ts`, `invoices.ts`, `journal-entries.ts`, `lot-transfers.ts`, `notifications.ts`, `payments.ts`, `projects.ts`, `stages.ts`, `todos.ts`, `vendors.ts`
+- **Action file architecture:** All server actions live in `src/app/actions/`. There are no route-level `actions.ts` files under `src/app/(app)/**`. Current files: `banking.ts`, `bank-transactions.ts`, `contacts.ts`, `contracts.ts`, `cost-codes.ts`, `create-project.ts`, `documents.ts`, `draws.ts` (assemble, submit, fund), `field-logs.ts`, `invoice-batch.ts`, `invoices.ts`, `journal-entries.ts`, `lot-transfers.ts`, `notifications.ts`, `payments.ts`, `projects.ts`, `stages.ts`, `todos.ts`, `vendor-payments.ts` (record check, adjust, reverse adjustment on a funded draw), `vendors.ts`
 - **GL system:** Write all new journal entries to `journal_entries` + `journal_entry_lines`. The `gl_entries` table is legacy — do not use it for new entries
 - **`wip_ap_posted` flag:** Set to `true` on an invoice once DR WIP / CR AP has been posted. `fundDraw` checks this flag before posting WIP/AP to prevent double-entry. Always check this flag when writing any code that might post WIP/AP entries
 - **`loans.current_balance`:** Auto-incremented by `fundDraw` — do not manually update unless correcting historical data
@@ -848,3 +850,4 @@ All journal entries are posted automatically by server actions. **Never manually
 - **Touch-visible row actions:** use the `reveal-on-hover` utility (globals.css) instead of `opacity-0 group-hover:opacity-100` — the latter hides edit/delete buttons entirely on iPhone, where there is no hover
 - **Row cap and URL-length rule (`src/lib/supabase/batch.ts`):** a `select` returns at most 1,000 rows and truncates silently — `.limit(2000)` does not lift it — and a long `.in()` list fails as a bare "Bad Request" because filters travel in the URL. Any read of a table that grows without bound (invoices, line items, journal lines, build stages, payments, field logs/to-dos, documents) must go through `fetchAll((from, to) => query.order("id").range(from, to))`; any `.in()` whose list can grow past ~100 values must go through `fetchInChunks(ids, (chunk) => query.in(col, chunk))`. Prefer a SQL RPC when only totals are needed (e.g. `get_project_budget_totals`, `get_project_invoice_actuals`). Never filter by "every ID we have ever seen" — start from the small set (e.g. `pending_draw = true`) and narrow in code
 - **Tests:** `npm test` runs Vitest over `src/**/*.test.ts`; `npm run typecheck` runs `tsc --noEmit`. CI (`.github/workflows/ci.yml`) runs both on every push to `main` and every pull request. Keep business rules in pure functions under `src/lib/` (see `draw-eligibility.ts`) so they can be tested without a database
+- **Parallel per-row writes:** use `mapInBatches(items, n, step)` from `src/lib/supabase/batch.ts` for independent row-by-row writes (schedule reset, bank auto-match). Keep ledger-posting loops sequential

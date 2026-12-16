@@ -95,8 +95,26 @@ export async function GET(
 
   // ── Fetch available vendor credits (informational — applied at payment) ──
 
+  type VendorCreditRow = {
+    id: string;
+    vendor_id: string;
+    credit_date: string;
+    credit_number: string | null;
+    amount: number | string;
+    applied_amount: number | string | null;
+    reason: string | null;
+  };
+  type RemittanceInvoice = {
+    id: string;
+    invoice_number: string | null;
+    invoice_date: string | null;
+    amount: number | null;
+    cost_codes: { description: string } | null;
+    projects: { name: string; address: string | null } | null;
+  };
+
   const vendorIds = vendorPayments
-    .map((vp) => (vp as any).vendor_id as string | null)
+    .map((vp) => vp.vendor_id)
     .filter((v): v is string => !!v);
 
   const { data: availableCredits } = vendorIds.length
@@ -106,7 +124,7 @@ export async function GET(
         .in("vendor_id", vendorIds)
         .eq("status", "available")
         .order("credit_date")
-    : { data: [] as any[] };
+    : { data: [] as VendorCreditRow[] };
 
   type CreditRow = {
     credit_date: string;
@@ -115,7 +133,7 @@ export async function GET(
     reason: string | null;
   };
   const creditsByVendor = new Map<string, CreditRow[]>();
-  for (const c of (availableCredits ?? []) as any[]) {
+  for (const c of (availableCredits ?? []) as VendorCreditRow[]) {
     const remaining = Number(c.amount ?? 0) - Number(c.applied_amount ?? 0);
     if (remaining <= 0.005) continue;
     if (!creditsByVendor.has(c.vendor_id)) creditsByVendor.set(c.vendor_id, []);
@@ -129,9 +147,9 @@ export async function GET(
 
   // ── Group by vendor_payment_id ────────────────────────────────────────────
 
-  const invoicesByVp = new Map<string, any[]>();
+  const invoicesByVp = new Map<string, RemittanceInvoice[]>();
   for (const link of links ?? []) {
-    const inv = link.invoices as any;
+    const inv = link.invoices as RemittanceInvoice | null;
     if (!inv) continue;
     if (!invoicesByVp.has(link.vendor_payment_id))
       invoicesByVp.set(link.vendor_payment_id, []);
@@ -335,7 +353,7 @@ export async function GET(
         );
         const invNumStr = trunc(inv.invoice_number ?? "—", 13);
         const dateStr = fmtDate(inv.invoice_date);
-        const catStr = trunc((inv.cost_codes as any)?.name ?? "—", 22);
+        const catStr = trunc(inv.cost_codes?.description ?? "—", 22);
         const amtStr = fmt(inv.amount);
 
         page.drawText(projStr, {
@@ -487,8 +505,8 @@ export async function GET(
     }
 
     // ── Available Vendor Credits ──────────────────────────────────────────────
-    const vendorCredits = (vp as any).vendor_id
-      ? creditsByVendor.get((vp as any).vendor_id) ?? []
+    const vendorCredits = vp.vendor_id
+      ? creditsByVendor.get(vp.vendor_id) ?? []
       : [];
     if (vendorCredits.length > 0) {
       y -= 10;

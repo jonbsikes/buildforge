@@ -926,6 +926,24 @@ Audit on 2026-04-23 surfaced remaining cleanup the earlier phases deferred. The 
 
 ---
 
+### Step 29 — Ship Step 28 + Transfer Lot; atomic draw funding; batching; module splits ✅ DONE (on `main`, 2026-12-16)
+
+- **Shipped:** Step 28 branch and the `lot-transfer-action` branch (Transfer Lot button + Turbopack root pin) merged to `main`.
+- **Line endings:** `.gitattributes` (`* text=auto eol=lf`); 122 CRLF files renormalised, no content change.
+- **Atomic draw funding:** `src/lib/draw-funding.ts` (`buildFundingPlan`, pure, 10 tests) + migration `048_fund_draw_apply.sql` (applied). `fundDraw` is now read → plan → one RPC. The old `'funding'` claim status is no longer written. Verified: the plan's loan allocation reproduces all 72 historical `DRAW-LOAN` credit lines across the 12 funded draws, and `fund_draw_apply` was dry-run against draw #13 as an authenticated admin inside a rolled-back transaction (2 JEs, 5 vendor payments, loan balances +$4,504.64, 0 invoices left pending). **Not yet exercised through the UI on a real draw.**
+- **Batching:** `resetSchedule` (54 sequential UPDATEs → batches of 10 + one INSERT) and bank-import auto-match (5 transactions at a time) via `mapInBatches`. Payment/void loops deliberately left sequential (few rows, ledger write order matters).
+- **Module splits (pure moves, line-for-line verified):** `draws.ts` → `draws.ts` + `vendor-payments.ts`; `PaymentRegisterClient.tsx` → 5 files; `InvoiceUploadForm.tsx` → 5 files.
+- **Type escapes:** removed `any` from bank reconciliation, remittances page and remittance PDF route. Side effect: the remittance PDF's category column read `cost_codes.name` while the query aliases it to `description`, so it always printed "—"; it now prints the cost code name.
+
+**Left on purpose:**
+- `invoices.ts` (1,927 lines) — its exported actions share private helpers (`applyStatusTransition`, `postWipApReversal`, …). Splitting it means moving those into a non-`"use server"` module so they are not exposed as callable server actions; do it as its own step with tests around the status machine first.
+- `InvoicesTable.tsx` (1,191) and `JournalEntriesClient.tsx` (919) — single components; splitting them is a redesign, not a move.
+- `any` in react-pdf style arrays, `rate-limit.ts`, report registry — library typing friction.
+- `eslint-disable` lines — all are `react-hooks/exhaustive-deps` or `no-img-element` for signed URLs.
+- Server-side pagination of the invoices list.
+
+---
+
 ## What To Leave Alone
 
 - **`proxy.ts` naming** — Next.js 15.3+ convention, not a typo.
