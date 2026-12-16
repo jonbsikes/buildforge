@@ -902,6 +902,30 @@ Audit on 2026-04-23 surfaced remaining cleanup the earlier phases deferred. The 
 
 ---
 
+### Step 28 — Row-cap / URL-length sweep, page-load parallelism, first tests + CI ✅ DONE (branch `cleanup/speed-and-safety`)
+
+**Trigger:** 2026-12-16 — "Create Draft Draw" failed with a bare "Bad Request". `createDraw` sent every historical line-item invoice ID (505) and every already-drawn invoice ID (120) as URL filters; the URL outgrew the gateway limit. Hot-fixed on `main` in `747abfc`.
+
+**What shipped on this branch:**
+- `src/lib/supabase/batch.ts` — `fetchAll` (pages past the 1,000-row cap), `fetchInChunks` (keeps `.in()` lists ≤ 100), `chunk`. Rule documented in CLAUDE.md → Developer Notes.
+- Every unbounded read of a growing table now pages: projects tree, reports (budget variance, job cost, subdivision, gantt, stage progress, field logs, overview, tax export line items), AP aging, vendor spend, financial hub, to-dos, documents, payment register, invoices list.
+- Projects tree budget/actual totals now use the dashboard's SQL RPCs. **Behaviour change:** per-home actuals in the tree were summed from invoice headers and mis-attributed multi-project invoices (off by up to ~$14k per home on 2026-12-16; company total identical). They now match the dashboard.
+- Chunked ID filters: payment register, bank reconciliation + account pages, bank auto-match, cost-code invoice drill-down, AP needs-attention check.
+- Parallel queries on draw detail, remittances, invoice detail, invoice edit pages.
+- `src/lib/draw-eligibility.ts` — pure "which invoices belong on this lender's draw" rule, extracted from `createDraw`.
+- Vitest + 29 tests (batch helpers, draw eligibility, JE balance pre-check, stage schedules, draw naming); GitHub Actions CI (typecheck + tests).
+
+**Verification:** `tsc --noEmit` clean, `vitest run` 29/29, `next build` clean. Not exercised in a browser against live data.
+
+**Deferred (need sign-off — they change money-posting code or the live schema):**
+- `fund_draw` as a single Postgres function (true atomicity; removes the read-then-add on `loans.current_balance`).
+- Batch the per-item database calls inside loops in `payments.ts`, `draws.ts`, `bank-transactions.ts`.
+- Split the god-modules (`invoices.ts`, `draws.ts`, `PaymentRegisterClient.tsx`, `InvoiceUploadForm.tsx`); remaining `any` / lint suppressions.
+- Server-side pagination for the invoices list (it still ships every invoice to the browser).
+- `.gitattributes` line-ending normalisation (122 files are CRLF, 291 LF — source of phantom diffs).
+
+---
+
 ## What To Leave Alone
 
 - **`proxy.ts` naming** — Next.js 15.3+ convention, not a typo.

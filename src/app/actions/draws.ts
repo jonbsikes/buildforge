@@ -9,6 +9,8 @@ import {
 } from "@/lib/cache";
 import { getAccountIdMap } from "@/lib/gl/accounts";
 import { postJournalEntry } from "@/lib/gl/postEntry";
+import { chunk } from "@/lib/supabase/batch";
+import { drawTotal, selectInvoicesForLender } from "@/lib/draw-eligibility";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -48,17 +50,6 @@ export interface DrawableInvoice {
 
 const LOCKING_DRAW_STATUSES = ["draft", "submitted", "funding", "funded", "paid"];
 
-// PostgREST filters travel in the request URL. Keep every `.in()` list small
-// so the URL can never outgrow the gateway limit (which surfaces as a bare
-// "Bad Request") no matter how much invoice/draw history accumulates.
-const ID_CHUNK = 100;
-
-function chunkIds(ids: string[]): string[][] {
-  const out: string[][] = [];
-  for (let i = 0; i < ids.length; i += ID_CHUNK) out.push(ids.slice(i, i + ID_CHUNK));
-  return out;
-}
-
 /**
  * Of the given candidate invoices, returns the ones already linked to any
  * draw — draft, submitted, funding, funded, or paid. An invoice can only ride
@@ -78,7 +69,7 @@ async function getLockedInvoiceIds(
   if (candidateIds.length === 0) return { locked };
 
   const links: { draw_id: string; invoice_id: string }[] = [];
-  for (const ids of chunkIds(candidateIds)) {
+  for (const ids of chunk(candidateIds)) {
     const { data, error } = await supabase
       .from("draw_invoices")
       .select("draw_id, invoice_id")
@@ -89,7 +80,7 @@ async function getLockedInvoiceIds(
   if (links.length === 0) return { locked };
 
   const lockingDrawIds = new Set<string>();
-  for (const ids of chunkIds([...new Set(links.map((l) => l.draw_id))])) {
+  for (const ids of chunk([...new Set(links.map((l) => l.draw_id))])) {
     const { data, error } = await supabase
       .from("loan_draws")
       .select("id")
@@ -147,7 +138,7 @@ export async function getDrawableInvoices(): Promise<{
   const invoiceIds = rows.map((r) => r.id);
   const lineItemsByInvoice = new Map<string, { project_id: string | null; amount: number | null }[]>();
   if (invoiceIds.length > 0) {
-    for (const ids of chunkIds(invoiceIds)) {
+    for (const ids of chunk(invoiceIds)) {
       const { data: liRows, error: liErr } = await supabase
         .from("invoice_line_items")
         .select("invoice_id, project_id, amount")
@@ -297,25 +288,21 @@ export async function createDraw(
   const lockCheck = await getLockedInvoiceIds(supabase, candidateIds);
   if (lockCheck.error) return { error: lockCheck.error };
 
-  // An invoice qualifies if its header project OR any line item belongs to one
-  // of this lender's projects (multi-project invoices may have a different
-  // dominant project)
-  const lineItemMatch = new Set<string>();
-  for (const ids of chunkIds(candidateIds)) {
+  const candidateLineItems: { invoice_id: string; project_id: string | null }[] = [];
+  for (const ids of chunk(candidateIds)) {
     const { data: liRows, error: liErr } = await supabase
       .from("invoice_line_items")
       .select("invoice_id, project_id")
       .in("invoice_id", ids);
     if (liErr) return { error: liErr.message };
-    for (const li of liRows ?? []) {
-      if (li.project_id && lenderProjectIds.has(li.project_id)) lineItemMatch.add(li.invoice_id);
-    }
+    candidateLineItems.push(...(liRows ?? []));
   }
 
-  const invRows = (candidates ?? []).filter(
-    (r) =>
-      !lockCheck.locked.has(r.id) &&
-      ((r.project_id != null && lenderProjectIds.has(r.project_id)) || lineItemMatch.has(r.id))
+  const invRows = selectInvoicesForLender(
+    candidates ?? [],
+    candidateLineItems,
+    lenderProjectIds,
+    lockCheck.locked
   );
   if (invRows.length === 0) {
     return { error: "No qualifying invoices found for this lender" };
@@ -331,7 +318,7 @@ export async function createDraw(
   }
 
   const invoiceIds = qualifiedRows.map((r) => r.id);
-  const total = qualifiedRows.reduce((s, r) => s + (r.amount ?? 0), 0);
+  const total = drawTotal(qualifiedRows);
 
   if (total <= 0) {
     return { error: "Draw total must be greater than zero" };
